@@ -19,7 +19,7 @@ from src.crud import (
 )
 from src.services import VoiceInteractionService, DoubaoAPI, generate_image_with_fallback
 from src.business_logic import (
-    process_llm_interaction, is_device_drawing, archive_after_print
+    process_llm_interaction, is_device_drawing, archive_after_print, get_last_draw_error
 )
 from src.logger import setup_logger
 from src.conversation_crud import ConversationManager
@@ -176,6 +176,7 @@ async def get_ready_drawings(request: Request):
         "latest": drawings[-1] if drawings else None,
         "scroll_id": (context or {}).get("current_scroll_id"),
         "seed": (context or {}).get("current_seed"),
+        "last_error": get_last_draw_error(token),
     }
 
 @router.get("/api/device/v1/print-jobs")
@@ -408,7 +409,9 @@ async def device_draw(req: DeviceDrawRequest, request: Request):
         )
         urls = result.get("urls") or []
         if not urls:
-            raise HTTPException(status_code=502, detail="Image generation returned no URL")
+            err_msg = result.get("error") or "Image generation returned no URL"
+            logger.error(f"[DEVICE_DRAW] All engines failed token={token[:5]}***: {err_msg}")
+            raise HTTPException(status_code=502, detail=f"Image generation failed: {err_msg[:200]}")
         image_url = urls[0]
         return {
             "success": True,

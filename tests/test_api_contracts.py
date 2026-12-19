@@ -91,6 +91,23 @@ class TestApiContracts(unittest.TestCase):
         self.assertEqual(kwargs["json"]["req_params"]["text"], "你好小朋友")
         self.assertEqual(kwargs["json"]["req_params"]["audio_params"]["format"], "mp3")
 
+    @patch("src.core.psych_analysis.query_psych_vectors")
+    def test_psych_similarity_search_and_empty_summary(self, mock_query):
+        from src.core.psych_analysis import similarity_search_vectors, generate_growths_summary
+
+        mock_query.return_value = [
+            {"id": "1", "embedding": [1.0, 0.0], "child_text": "小猫", "ai_response": "好", "timestamp": 1.0, "metadata": {}},
+            {"id": "2", "embedding": [0.0, 1.0], "child_text": "恐龙", "ai_response": "好", "timestamp": 2.0, "metadata": {}},
+        ]
+        hits = similarity_search_vectors("dev-1", [1.0, 0.1], top_k=1)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["id"], "1")
+
+        mock_query.return_value = []
+        summary = generate_growths_summary("dev-1")
+        self.assertEqual(summary["total_interactions"], 0)
+        self.assertEqual(summary["emotions"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

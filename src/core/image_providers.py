@@ -21,7 +21,6 @@ class IdeogramAPI:
         self.api_key = IDEOGRAM_API_KEY
         self.base_url = "https://api.ideogram.ai/v1"
 
-    @retry_with_backoff(max_retries=1)
     def generate_image(
         self,
         prompt: str,
@@ -69,7 +68,7 @@ class IdeogramAPI:
             url,
             headers={"Api-Key": self.api_key},
             files=multipart_fields,
-            timeout=45,
+            timeout=(5, 25),
         )
 
         if response.status_code == 200:

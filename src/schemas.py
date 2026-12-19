@@ -3,7 +3,7 @@ from pydantic import BaseModel, Field
 
 class GenerateRequest(BaseModel):
     prompt: str
-    engine: str = "replicate"
+    engine: str = "ideogram"
     protagonist: Optional[str] = None
     anchorImageBase64: Optional[str] = None
     seed: Optional[int] = None

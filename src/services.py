@@ -11,18 +11,16 @@ from typing import Optional, List, Dict, Any
 import httpx
 from openai import OpenAI, AsyncOpenAI
 import requests
-import replicate
 
 from src.config import (
     ARK_API_KEY, ARK_BASE_URL, ARK_AUDIO_MODEL, ARK_CHAT_MODEL, ARK_DRAW_MODEL, ARK_TTS_MODEL,
     EMBEDDING_MODEL_VISION, EMBEDDING_MODEL_TEXT,
     DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL,
-    REPLICATE_API_TOKEN, IDEOGRAM_API_KEY,
+    IDEOGRAM_API_KEY,
     IMAGE_ENGINE_ORDER,
     STT_API_KEY, STT_BASE_URL, STT_MODEL,
     TTS_API_KEY, TTS_BASE_URL,
     SILICONFLOW_API_KEY, SILICONFLOW_STT_MODEL,
-    OPENAI_API_KEY,
     VOLC_TTS_V3_API_KEY, VOLC_TTS_V3_APP_ID, VOLC_TTS_V3_ACCESS_KEY, VOLC_TTS_V3_RESOURCE_ID,
     VOLC_TTS_V3_VOICE_TYPE, VOLC_TTS_V3_URL, VOLC_TTS_V3_FORMAT, VOLC_TTS_V3_SAMPLE_RATE
 )
@@ -223,15 +221,6 @@ class DeepSeekAPI:
                 "model": SILICONFLOW_STT_MODEL or "FunAudioLLM/SenseVoiceSmall"
             })
 
-        # 3. OpenAI Fallback
-        if OPENAI_API_KEY:
-            providers.append({
-                "name": "OpenAI",
-                "key": OPENAI_API_KEY,
-                "url": "https://api.openai.com/v1",
-                "model": "whisper-1"
-            })
-
         if not providers:
             print("[ERROR] [STT] No valid STT providers configured in environment variables.")
             return ""
@@ -415,10 +404,6 @@ class DeepSeekAPI:
         if SILICONFLOW_API_KEY and not (TTS_BASE_URL and "siliconflow" in TTS_BASE_URL.lower()):
              providers.append({"name": "SiliconFlow", "key": SILICONFLOW_API_KEY, "url": "https://api.siliconflow.cn/v1"})
 
-        # 4. OpenAI Fallback
-        if OPENAI_API_KEY:
-            providers.append({"name": "OpenAI", "key": OPENAI_API_KEY, "url": "https://api.openai.com/v1"})
-
         if not providers:
             print("[WARNING] [TTS] No valid TTS providers configured.")
             return None
@@ -517,21 +502,24 @@ class DoubaoAPI:
         self.chat_model = ARK_CHAT_MODEL
         self.draw_model = ARK_DRAW_MODEL
         chat_timeout = httpx.Timeout(15.0, connect=3.0)
-        draw_timeout = httpx.Timeout(60.0, connect=5.0)
+        draw_timeout = httpx.Timeout(30.0, connect=5.0)
         self.client = OpenAI(
             api_key=self.api_key,
             base_url=self.base_url,
             timeout=chat_timeout,
+            max_retries=0,
         ) if self.api_key else None
         self.draw_client = OpenAI(
             api_key=self.api_key,
             base_url=self.base_url,
             timeout=draw_timeout,
+            max_retries=0,
         ) if self.api_key else None
         self.async_client = AsyncOpenAI(
             api_key=self.api_key,
             base_url=self.base_url,
             timeout=chat_timeout,
+            max_retries=0,
         ) if self.api_key else None
         self._consecutive_embedding_failures = 0
 
@@ -599,19 +587,20 @@ class DoubaoAPI:
                 size=size,
                 response_format="url",
                 extra_body=extra_body,
-                timeout=45,
+                timeout=30.0,
             )
 
-        print(f"[DEBUG] [DOUBAO_DRAW] Generating square prompt: '{optimized_prompt}' seed={seed}")
+        print(f"[DEBUG] [DOUBAO_DRAW] Generating square prompt (model={self.draw_model}) seed={seed}")
         try:
             try:
                 response = request_image(optimized_prompt)
             except Exception as size_err:
-                print(f"[WARNING] [DOUBAO_DRAW] 2048x2048 failed ({size_err}); retrying 2K/1.5K")
-                try:
-                    response = request_image(optimized_prompt, size="2K")
-                except Exception:
-                    response = request_image(optimized_prompt, use_seed=False, size="1.5K")
+                err_lower = str(size_err).lower()
+                is_size_param_err = any(k in err_lower for k in ("size", "resolution", "invalidparameter", "400"))
+                if not is_size_param_err:
+                    raise
+                print(f"[WARNING] [DOUBAO_DRAW] 2048x2048 rejected ({size_err}); retrying size='2K'")
+                response = request_image(optimized_prompt, size="2K")
             urls = [item.url for item in response.data]
             print(f"[DEBUG] [DOUBAO_DRAW] Success! Generated URL: {urls[0] if urls else 'None'}")
             return urls
@@ -739,22 +728,6 @@ class DoubaoAPI:
             except Exception as sf_err:
                 print(f"[WARNING] [EMBED] SiliconFlow embedding failed: {sf_err}")
 
-        # 3. Fallback: OpenAI text-embedding-3-small
-        if OPENAI_API_KEY:
-            try:
-                print(f"[DEBUG] [EMBED] Trying OpenAI fallback with text-embedding-3-small...")
-                oa_client = OpenAI(api_key=OPENAI_API_KEY)
-                response = oa_client.embeddings.create(
-                    model="text-embedding-3-small",
-                    input=[text],
-                    timeout=10
-                )
-                print(f"[DEBUG] [EMBED] OpenAI text-embedding-3-small success!")
-                self._consecutive_embedding_failures = 0
-                return response.data[0].embedding
-            except Exception as oa_err:
-                print(f"[WARNING] [EMBED] OpenAI embedding failed: {oa_err}")
-
         self._consecutive_embedding_failures = getattr(self, "_consecutive_embedding_failures", 0) + 1
         print(f"[CRITICAL_ALERT] [EMBED_DEGRADED] Embedding failure detected! (Consecutive failures: {self._consecutive_embedding_failures})")
         if self._consecutive_embedding_failures >= 5:
@@ -874,84 +847,6 @@ class DoubaoAPI:
         return DeepSeekAPI.get_instance().generate_speech_bytes(text, voice_name=voice_name)
 
 
-class ReplicateAPI:
-    _instance = None
-
-    @classmethod
-    def get_instance(cls):
-        if cls._instance is None:
-            cls._instance = cls()
-        return cls._instance
-
-    def __init__(self):
-        self.api_key = REPLICATE_API_TOKEN
-
-    @retry_with_backoff(max_retries=3)
-    def generate_text(self, prompt: str, max_tokens: int = 100) -> str:
-        # Try DeepSeek first if available, as it's more reliable in China
-        if DEEPSEEK_API_KEY:
-            try:
-                ds = DeepSeekAPI()
-                res = ds.generate_text(prompt)
-                return res.get("text", "").strip()
-            except Exception as e:
-                print(f"DeepSeek translation fallback error: {e}")
-
-        if not self.api_key:
-            raise ValueError("REPLICATE_API_TOKEN is not set.")
-        
-        try:
-            output = replicate.run(
-                "meta/meta-llama-3-8b-instruct",
-                input={
-                    "prompt": prompt,
-                    "max_tokens": max_tokens,
-                    "temperature": 0.1,
-                    "top_p": 0.9
-                }
-            )
-            return "".join(output).strip()
-        except Exception as e:
-            raise RuntimeError(f"Replicate API Error (Text Gen): {e}")
-
-    @retry_with_backoff(max_retries=3)
-    def generate_image(self, prompt: str, seed: Optional[int] = None, protagonist: Optional[str] = None, ref_image: Optional[str] = None, aspect_ratio: str = "1:1", num_images: int = 1, style: str = "default") -> Optional[List[str]]:
-        if not self.api_key:
-            raise ValueError("REPLICATE_API_TOKEN is not set.")
-            
-        char_context = f"Main character: {protagonist}. " if protagonist else ""
-        ref_context = "Maintain visual style of previous drawings. " if ref_image else ""
-        
-        style_prompts = {
-            "cartoon": "Line art artistic cartoon work, coloring book style",
-            "realistic": "Realistic highly detailed sketch, pencil sketch style",
-            "watercolor": "Watercolor style line art, ink wash, expressive brush strokes",
-            "default": "Simple black and white line art, 1-bit color style, vector line style"
-        }
-        style_prompt = style_prompts.get(style.lower(), style_prompts["default"])
-        
-        full_prompt = f"{char_context}{ref_context}Scenario: {prompt}. {style_prompt}, binary image, no gray, high contrast, sharp edges, pure white background, centered. CRITICAL: NO TEXT, NO ENGLISH WORDS."
-        
-        try:
-            input_data = {
-                "prompt": full_prompt,
-                "aspect_ratio": aspect_ratio,
-            }
-            if seed is not None:
-                input_data["seed"] = seed
-                
-            output = replicate.run(
-                "bytedance/seedream-4",
-                input=input_data
-            )
-            
-            if isinstance(output, list):
-                return [str(item) for item in output]
-            return [str(output)]
-        except Exception as e:
-            raise RuntimeError(f"Replicate API Error (Image Gen): {e}")
-
-
 def generate_image_with_fallback(prompt: str, seed: Optional[int] = None, protagonist: Optional[str] = None, ref_image: Optional[str] = None, aspect_ratio: str = "1:1", num_images: int = 1, style: str = "default", preferred_engine: Optional[str] = None, skip_cache: bool = False) -> Dict[str, Any]:
     global IMAGE_CACHE
     cache_key = get_image_cache_key(prompt, seed, protagonist, ref_image, aspect_ratio, num_images, style, preferred_engine)
@@ -969,14 +864,15 @@ def generate_image_with_fallback(prompt: str, seed: Optional[int] = None, protag
             "engine": entry.get("engine"),
         }
 
-    engines = [e for e in IMAGE_ENGINE_ORDER if e in ("ideogram", "doubao", "replicate")]
+    engines = [e for e in IMAGE_ENGINE_ORDER if e in ("ideogram", "doubao")]
     if not engines:
         engines = ["ideogram", "doubao"]
     if preferred_engine:
         pref = preferred_engine.lower()
-        if pref in engines:
-            engines.remove(pref)
-        engines.insert(0, pref)
+        if pref in ("ideogram", "doubao"):
+            if pref in engines:
+                engines.remove(pref)
+            engines.insert(0, pref)
 
     errors = []
     for engine in engines:
@@ -987,17 +883,10 @@ def generate_image_with_fallback(prompt: str, seed: Optional[int] = None, protag
                 if not provider.draw_client:
                     raise RuntimeError("ARK_API_KEY is not configured")
                 image_urls = provider.generate_image(prompt, aspect_ratio, num_images, seed=seed)
-            elif engine == "ideogram":
+            else:
                 provider = IdeogramAPI.get_instance()
                 if not provider.api_key:
                     raise RuntimeError("IDEOGRAM_API_KEY is not configured")
-                image_urls = provider.generate_image(
-                    prompt, seed, protagonist, ref_image, aspect_ratio, num_images, style
-                )
-            else:
-                provider = ReplicateAPI.get_instance()
-                if not provider.api_key:
-                    raise RuntimeError("REPLICATE_API_TOKEN is not configured")
                 image_urls = provider.generate_image(
                     prompt, seed, protagonist, ref_image, aspect_ratio, num_images, style
                 )

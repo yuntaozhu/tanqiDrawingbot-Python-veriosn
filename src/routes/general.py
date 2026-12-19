@@ -4,7 +4,7 @@ import time
 from fastapi import APIRouter, HTTPException
 from src.schemas import GenerateRequest, FeedbackRequest
 from src.crud import save_history_to_db, save_feedback_to_db, get_history_from_db
-from src.services import ReplicateAPI, generate_image_with_fallback
+from src.services import DoubaoAPI, DeepSeekAPI, generate_image_with_fallback
 from src.utils import process_line_art_image, get_raw_bitmap_hex, get_embedded_bitmap, get_image_metadata
 from src.logger import setup_logger
 
@@ -15,15 +15,29 @@ router = APIRouter()
 async def health_check():
     return {"status": "ok", "timestamp": time.time()}
 
+def _generate_short_text(prompt: str) -> str:
+    doubao = DoubaoAPI.get_instance()
+    if doubao.client:
+        resp = doubao.client.chat.completions.create(
+            model=doubao.chat_model,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=150,
+            temperature=0.1,
+            timeout=15,
+        )
+        return (resp.choices[0].message.content or "").strip()
+    deepseek = DeepSeekAPI.get_instance()
+    res = deepseek.generate_text(prompt)
+    return (res.get("text") or "").strip()
+
+
 @router.post("/api/generate")
 async def generate_drawing(req: GenerateRequest):
-    replicate_api = ReplicateAPI.get_instance()
-    
     # 1-3. Run translation, protagonist extraction, and title generation concurrently
     async def _translate_prompt():
         try:
             return await asyncio.to_thread(
-                replicate_api.generate_text,
+                _generate_short_text,
                 f"Translate the following text into English. Output ONLY the English translation, no other text. Text: {req.prompt}",
             )
         except (PermissionError, ValueError):
@@ -37,7 +51,7 @@ async def generate_drawing(req: GenerateRequest):
             return req.protagonist
         sys_prompt = f"从以下描述中提取主角。要求：1. 必须是纯中文词汇。2. 必须是幼儿易懂的极简词汇（如：小兔子、红赛车、大恐龙）。3. 严禁包含任何英文字符或拼音。描述：{req.prompt}"
         try:
-            return await asyncio.to_thread(replicate_api.generate_text, sys_prompt)
+            return await asyncio.to_thread(_generate_short_text, sys_prompt)
         except (PermissionError, ValueError):
             raise
         except Exception as e:
@@ -47,7 +61,7 @@ async def generate_drawing(req: GenerateRequest):
     async def _summarize_title():
         title_prompt = f"请将绘画描述总结为一个幼儿标题。要求：1. 必须是2-5个字的极简中文词汇，适合3岁幼儿（如：漂亮小鱼、开心小熊）。2. 严禁出现任何英文单词、字母或拼音。3. 在标题开头或结尾增加一个匹配的表情符号(Emoji)。描述内容：{req.prompt}"
         try:
-            return (await asyncio.to_thread(replicate_api.generate_text, title_prompt)) or "🎨 奇妙画作"
+            return (await asyncio.to_thread(_generate_short_text, title_prompt)) or "🎨 奇妙画作"
         except (PermissionError, ValueError):
             raise
         except Exception as e:
@@ -70,7 +84,7 @@ async def generate_drawing(req: GenerateRequest):
     if protagonist and any('\u4e00' <= char <= '\u9fa5' for char in protagonist):
         try:
             translated = await asyncio.to_thread(
-                replicate_api.generate_text,
+                _generate_short_text,
                 f"Translate the following text into English. Output ONLY the English translation, no other text. Text: {protagonist}",
             )
             if translated:
