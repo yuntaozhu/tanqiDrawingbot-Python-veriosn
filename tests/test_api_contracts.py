@@ -108,6 +108,22 @@ class TestApiContracts(unittest.TestCase):
         self.assertEqual(summary["total_interactions"], 0)
         self.assertEqual(summary["emotions"], [])
 
+    def test_high_res_preview_and_320_bitmap(self):
+        import io
+        from PIL import Image
+        from src.utils import process_line_art_and_bitmap
+
+        buf = io.BytesIO()
+        Image.new("RGB", (512, 512), "white").save(buf, format="PNG")
+        data_uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("utf-8")
+
+        preview_uri, bitmap_hex = process_line_art_and_bitmap(data_uri)
+        self.assertTrue(preview_uri.startswith("data:image/png;base64,"))
+        preview_bytes = base64.b64decode(preview_uri.split(",", 1)[1])
+        preview_img = Image.open(io.BytesIO(preview_bytes))
+        self.assertEqual(preview_img.size, (1024, 1024))
+        self.assertEqual(len(bitmap_hex), 320 * 320 // 8 * 2)
+
 
 if __name__ == "__main__":
     unittest.main()

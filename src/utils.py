@@ -97,7 +97,7 @@ def load_image(image_url: str) -> Image.Image:
         return Image.open(io.BytesIO(response.content)).convert('RGB')
 
 def apply_line_art_filter(img: Image.Image, size: int = 320) -> Image.Image:
-    img = img.resize((size, size))
+    img = img.resize((size, size), Image.Resampling.LANCZOS)
     img_np = np.array(img)
     gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
     _, thresh = cv2.threshold(gray, 180, 255, cv2.THRESH_BINARY)
@@ -112,23 +112,30 @@ def encode_image_to_base64(img: Image.Image, format: str = "BMP") -> str:
         mime_type = "x-ms-bmp"
     return f"data:image/{mime_type};base64,{img_str}"
 
-def process_line_art_image(image_url: str, size: int = 320, apply_filter: bool = True) -> str:
+def process_line_art_image(image_url: str, size: int = 1024, apply_filter: bool = True) -> str:
     if not apply_filter:
         return image_url
     try:
         img = load_image(image_url)
-        img = apply_line_art_filter(img, size)
-        return encode_image_to_base64(img)
+        img = img.resize((size, size), Image.Resampling.LANCZOS).convert('L')
+        return encode_image_to_base64(img, format="PNG")
     except Exception as e:
         print(f"Error processing image: {e}")
         return image_url
 
-def process_line_art_and_bitmap(image_url: str, size: int = 320) -> tuple[str, str]:
-    """Downloads an image exactly once and extracts both processed base64 line-art and raw packed binary hex."""
+def process_line_art_and_bitmap(
+    image_url: str,
+    size: int = 320,
+    preview_size: int = 1024,
+) -> tuple[str, str]:
+    """Download image once; return high-res (1024x1024 PNG) preview and 320x320 1-bit packed hex for thermal printing."""
     try:
         img = load_image(image_url)
+        # High-resolution anti-aliased grayscale PNG for screen preview
+        img_preview = img.resize((preview_size, preview_size), Image.Resampling.LANCZOS).convert('L')
+        processed_image = encode_image_to_base64(img_preview, format="PNG")
+        # 320x320 1-bit packed bitmap for thermal printer
         img_filtered = apply_line_art_filter(img, size)
-        processed_image = encode_image_to_base64(img_filtered)
         bitmap_hex = img_filtered.tobytes().hex()
         return processed_image, bitmap_hex
     except Exception as e:
