@@ -4,6 +4,9 @@ import uuid
 from typing import List, Dict, Any, Optional, Tuple
 from src.database import SessionLocal
 from src.conversation_models import ConversationContext, DrawingHistory
+from src.logger import setup_logger
+
+logger = setup_logger("conversation_crud")
 
 class ConversationManager:
     @staticmethod
@@ -46,7 +49,7 @@ class ConversationManager:
                 "updated_at": record.updated_at
             }
         except Exception as e:
-            print(f"[ERROR] [CONV_CRUD] get_conversation_context failed: {e}")
+            logger.error(f"[CONV_CRUD] get_conversation_context failed: {e}")
             return None
         finally:
             db.close()
@@ -87,7 +90,7 @@ class ConversationManager:
             db.commit()
             return True
         except Exception as e:
-            print(f"[ERROR] [CONV_CRUD] create_or_update_conversation_context failed: {e}")
+            logger.error(f"[CONV_CRUD] create_or_update_conversation_context failed: {e}")
             db.rollback()
             return False
         finally:
@@ -125,10 +128,10 @@ class ConversationManager:
                 )
                 db.add(record)
             db.commit()
-            print(f"[INFO] [SCROLL] Ensured scroll {scroll_id} seed={seed} token={device_token[:8]}***")
+            logger.info(f"[SCROLL] Ensured scroll {scroll_id} seed={seed} token={device_token[:8]}***")
             return scroll_id, seed
         except Exception as e:
-            print(f"[ERROR] [CONV_CRUD] ensure_scroll failed: {e}")
+            logger.error(f"[CONV_CRUD] ensure_scroll failed: {e}")
             db.rollback()
             return str(uuid.uuid4()), ConversationManager._new_seed()
         finally:
@@ -169,7 +172,7 @@ class ConversationManager:
             db.commit()
             from src.crud import reset_scroll_seq_cursor
             reset_scroll_seq_cursor(scroll_id)
-            print(f"[INFO] [SCROLL] New scroll {scroll_id} seed={seed} token={device_token[:8]}***")
+            logger.info(f"[SCROLL] New scroll {scroll_id} seed={seed} token={device_token[:8]}***")
             return {
                 "success": True,
                 "scroll_id": scroll_id,
@@ -177,7 +180,7 @@ class ConversationManager:
                 "images": [],
             }
         except Exception as e:
-            print(f"[ERROR] [CONV_CRUD] start_new_scroll failed: {e}")
+            logger.error(f"[CONV_CRUD] start_new_scroll failed: {e}")
             db.rollback()
             return {"success": False, "scroll_id": None, "seed": None, "images": []}
         finally:
@@ -200,7 +203,7 @@ class ConversationManager:
                 for d in drawings
             ]
         except Exception as e:
-            print(f"[ERROR] [CONV_CRUD] get_drawing_history failed: {e}")
+            logger.error(f"[CONV_CRUD] get_drawing_history failed: {e}")
             return []
         finally:
             db.close()
@@ -236,7 +239,7 @@ class ConversationManager:
                 db.commit()
             return True
         except Exception as e:
-            print(f"[ERROR] [CONV_CRUD] delete_conversation_context failed: {e}")
+            logger.error(f"[CONV_CRUD] delete_conversation_context failed: {e}")
             db.rollback()
             return False
         finally:
@@ -251,7 +254,7 @@ class ConversationManager:
             db.commit()
             return deleted_count
         except Exception as e:
-            print(f"[ERROR] [CONV_CRUD] cleanup_expired_contexts failed: {e}")
+            logger.error(f"[CONV_CRUD] cleanup_expired_contexts failed: {e}")
             db.rollback()
             return 0
         finally:
@@ -283,10 +286,10 @@ class ConversationManager:
             )
             db.add(drawing)
             db.commit()
-            print(f"[INFO] [CONV_CRUD] Saved drawing record for job: {job_id}")
+            logger.info(f"[CONV_CRUD] Saved drawing record for job: {job_id}")
             return True
         except Exception as e:
-            print(f"[ERROR] [CONV_CRUD] save_drawing_record failed: {e}")
+            logger.error(f"[CONV_CRUD] save_drawing_record failed: {e}")
             db.rollback()
             return False
         finally:

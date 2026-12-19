@@ -1,6 +1,7 @@
 import os
+import secrets
 import time
-from fastapi import APIRouter, Request, HTTPException
+from fastapi import APIRouter, Depends, Request, HTTPException
 from fastapi.responses import HTMLResponse
 from src.config import ADMIN_KEY
 from src.crud import save_device_settings, get_device_settings
@@ -11,15 +12,19 @@ from src.business_logic import generate_growths_summary
 from src.logger import setup_logger
 
 logger = setup_logger("routes.admin")
-router = APIRouter()
+
+def verify_admin_token(request: Request):
+    if not ADMIN_KEY:
+        raise HTTPException(status_code=503, detail="Admin API is disabled: ADMIN_KEY is not configured")
+    auth_header = request.headers.get("Authorization") or ""
+    expected = f"Bearer {ADMIN_KEY}"
+    if not secrets.compare_digest(auth_header, expected):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+router = APIRouter(dependencies=[Depends(verify_admin_token)])
 
 @router.post("/api/admin/clear-cache")
 async def clear_cache(request: Request):
-    admin_key = ADMIN_KEY
-    if admin_key:
-        auth_header = request.headers.get("Authorization")
-        if auth_header != f"Bearer {admin_key}":
-            raise HTTPException(status_code=403, detail="Forbidden")
             
     # Clear memory caches
     from src.services import IMAGE_CACHE, STT_CACHE, TTS_CACHE
@@ -31,7 +36,7 @@ async def clear_cache(request: Request):
         if os.path.exists(f_path):
             os.remove(f_path)
             
-    print("All caches cleared manually.")
+    logger.info("All caches cleared manually.")
     return {"status": "success", "message": "All caches cleared"}
 
 @router.post("/api/admin/settings/{device_token}")
@@ -44,9 +49,11 @@ async def update_device_settings(device_token: str, request: Request):
         
         save_device_settings(device_token, voice_name)
         return {"success": True, "message": "Settings updated successfully", "voice_name": voice_name}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[SETTINGS] Failed to update settings for {device_token}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Failed to update device settings")
 
 @router.get("/api/admin/reports/{device_token}")
 async def get_admin_report(device_token: str):

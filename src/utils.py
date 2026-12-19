@@ -61,6 +61,9 @@ def retry_with_backoff(max_retries=3, initial_delay=1, backoff_factor=2, jitter=
     return decorator
 
 
+from src.core.audio_format import detect_audio_format
+
+
 def is_silent_wav_audio(audio_bytes: bytes, peak_threshold: float = 0.01) -> bool:
     """Return True only for parseable WAV input whose peak level is effectively silent."""
     try:
@@ -212,8 +215,11 @@ def get_image_metadata(image_url: str) -> Dict[str, Any]:
             "phash": "0" * 16
         }
 
-def preprocess_audio(audio_bytes: bytes) -> bytes:
-    """Preprocess audio to reduce noise and normalize volume using advanced techniques."""
+def preprocess_audio(audio_bytes: bytes, audio_format: str = None) -> bytes:
+    """Preprocess WAV audio to reduce noise and normalize volume; pass through non-WAV formats."""
+    fmt = audio_format or detect_audio_format(audio_bytes)
+    if fmt != "wav":
+        return audio_bytes
     try:
         import io
         import numpy as np

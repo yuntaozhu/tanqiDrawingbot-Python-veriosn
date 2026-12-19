@@ -14,11 +14,14 @@ This is the Python API version of the Toddler Drawing Dreamer project. It provid
 pip install -r requirements.txt
 ```
 
-2. Create a `.env` file in the root directory and add your API keys:
+2. Create a `.env` file in the root directory (see `.env.example`) and add your API keys:
 ```env
-GEMINI_API_KEY=your_gemini_api_key
-REPLICATE_API_TOKEN=your_replicate_api_token
+ADMIN_KEY=your_admin_key
+CORS_ALLOW_ORIGINS=*
+IMAGE_ENGINE_ORDER=ideogram,doubao
 IDEOGRAM_API_KEY=your_ideogram_api_key
+ARK_API_KEY=your_doubao_ark_api_key
+VOLC_REALTIME_API_KEY=your_volc_realtime_api_key
 ```
 
 ## Running the Server
@@ -77,14 +80,14 @@ Returns an array of generation objects, sorted by timestamp descending.
 ### 4. Voice Command (Device API)
 `POST /api/device/v1/voice`
 
-Handles voice commands from the device. Transcribes audio, processes with LLM, and returns text response + TTS audio.
+Handles voice commands from `TQ-course-player` (`audio/wav`) and `TQRobot` (`audio/webm` / `audio/wav`). Transcribes audio, processes with LLM, and returns text response + TTS audio + optional `action` (`draw`, `print`, or `robot`).
 
 **Headers:**
-- `x-device-token`: Your device token
-- `Content-Type`: `audio/wav`
+- `x-device-token`: Your device token (or `Authorization: Bearer <token>`)
+- `Content-Type`: `audio/wav` or `audio/webm`
 
 **Request Body:**
-Raw audio data (WAV format)
+Raw audio data (`WAV` or `WebM`)
 
 **Response:**
 ```json
@@ -92,6 +95,33 @@ Raw audio data (WAV format)
   "text_response": "好的，我这就画一张小兔子。",
   "action": { ... },
   "audio_base64": "base64-encoded-audio-data"
+}
+```
+
+### 5. Direct Line-Art Drawing (Device API for `TQ-course-player`)
+`POST /api/device/v1/draw`
+
+Generates a line-art drawing directly using the configured `IMAGE_ENGINE_ORDER` (`ideogram`, `doubao`).
+
+**Headers:**
+- `x-device-token`: Your device token (or `Authorization: Bearer <token>`)
+
+**Request Body:**
+```json
+{
+  "prompt": "一只可爱的小猫",
+  "aspect_ratio": "1:1",
+  "style": "default"
+}
+```
+
+**Response:**
+```json
+{
+  "success": true,
+  "image_url": "https://...",
+  "url": "https://...",
+  "engine": "ideogram"
 }
 ```
 

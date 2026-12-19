@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 import io
 from typing import Optional, List, Dict, Any
@@ -16,6 +17,7 @@ from src.config import (
     EMBEDDING_MODEL_VISION, EMBEDDING_MODEL_TEXT,
     DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL,
     REPLICATE_API_TOKEN, IDEOGRAM_API_KEY,
+    IMAGE_ENGINE_ORDER,
     STT_API_KEY, STT_BASE_URL, STT_MODEL,
     TTS_API_KEY, TTS_BASE_URL,
     SILICONFLOW_API_KEY, SILICONFLOW_STT_MODEL,
@@ -23,101 +25,60 @@ from src.config import (
     VOLC_TTS_V3_APP_ID, VOLC_TTS_V3_ACCESS_KEY, VOLC_TTS_V3_RESOURCE_ID,
     VOLC_TTS_V3_VOICE_TYPE, VOLC_TTS_V3_URL
 )
-from src.utils import retry_with_backoff, preprocess_audio, get_image_metadata
+from src.utils import retry_with_backoff, preprocess_audio, get_image_metadata, detect_audio_format
 from tts_conversion_helper import convert_audio_to_target_samplerate
 from src.volc_realtime import VolcRealtimeClient
-
-
-def normalize_tts_text(text: str) -> str:
-    """Strip wave dashes and lone 哦 so child TTS does not jump or chop."""
-    if not text:
-        return text
-    t = text.strip()
-    t = t.replace("～", "，").replace("~", "，").replace("〜", "，")
-    t = t.replace("…", "，").replace("...", "，")
-    if re.fullmatch(r"[哦喔噢啊呀]+[，。！？]*", t):
-        return "嗯，我在听。"
-    t = re.sub(r"哦[，。！？]*", "，", t)
-    t = re.sub(r"[，]{2,}", "，", t)
-    t = re.sub(r"^[，。\s]+", "", t)
-    t = re.sub(r"[，。\s]+$", lambda m: "。" if "。" in m.group(0) or "，" in m.group(0) else "", t)
-    return (t.strip() or text.strip())
+from src.core.tts_utils import normalize_tts_text, split_text_into_chunks
+from src.core.audio_buffer import VoiceInteractionService
+from src.core.image_providers import IdeogramAPI, get_image_cache_key
 
 CACHE_FILE = "image_cache.json"
 STT_CACHE_FILE = "stt_cache.json"
 TTS_CACHE_FILE = "tts_cache.json"
 MAX_CACHE_AGE_SECONDS = 7 * 24 * 60 * 60  # 7 days
+MAX_CACHE_ENTRIES = 500
+_CACHE_LOCK = threading.Lock()
 
 def load_cache(filename):
     if os.path.exists(filename):
         try:
-            with open(filename, "r") as f:
+            with open(filename, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception as e:
             print(f"Error loading cache {filename}: {e}")
     return {}
 
 def save_cache(filename, cache_data):
-    try:
-        # Maintenance: Remove old entries before saving
-        now = time.time()
-        to_delete = []
-        for key, entry in cache_data.items():
-            if isinstance(entry, dict) and "timestamp" in entry:
-                if now - entry["timestamp"] > MAX_CACHE_AGE_SECONDS:
-                    to_delete.append(key)
-        
-        for key in to_delete:
-            del cache_data[key]
-            
-        with open(filename, "w") as f:
-            json.dump(cache_data, f)
-    except Exception as e:
-        print(f"Error saving cache {filename}: {e}")
+    with _CACHE_LOCK:
+        try:
+            now = time.time()
+            to_delete = [
+                key for key, entry in list(cache_data.items())
+                if isinstance(entry, dict) and "timestamp" in entry and now - entry["timestamp"] > MAX_CACHE_AGE_SECONDS
+            ]
+            for key in to_delete:
+                cache_data.pop(key, None)
+
+            # Evict oldest entries if cache exceeds MAX_CACHE_ENTRIES
+            if len(cache_data) > MAX_CACHE_ENTRIES:
+                sorted_keys = sorted(
+                    cache_data.keys(),
+                    key=lambda k: cache_data[k].get("timestamp", 0) if isinstance(cache_data[k], dict) else 0
+                )
+                for k in sorted_keys[: len(cache_data) - MAX_CACHE_ENTRIES]:
+                    cache_data.pop(k, None)
+
+            snapshot = dict(cache_data)
+            tmp_path = f"{filename}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(snapshot, f)
+            os.replace(tmp_path, filename)
+        except Exception as e:
+            print(f"Error saving cache {filename}: {e}")
 
 IMAGE_CACHE = load_cache(CACHE_FILE)
 STT_CACHE = load_cache(STT_CACHE_FILE)
 TTS_CACHE = load_cache(TTS_CACHE_FILE)
-
-def split_text_into_chunks(text: str, max_chunk_len: int = 120) -> List[str]:
-    text = text.strip()
-    if not text:
-        return []
-    if len(text) <= max_chunk_len:
-        return [text]
-    
-    sentences = re.split(r'([。！？；\n!?;]+)', text)
-    chunks = []
-    current_chunk = ""
-    
-    for i in range(0, len(sentences), 2):
-        sentence = sentences[i]
-        delimiter = sentences[i+1] if i + 1 < len(sentences) else ""
-        part = sentence + delimiter
-        if not part.strip():
-            continue
-            
-        if len(current_chunk) + len(part) <= max_chunk_len:
-            current_chunk += part
-        else:
-            if current_chunk.strip():
-                chunks.append(current_chunk.strip())
-            current_chunk = part
-            
-    if current_chunk.strip():
-        chunks.append(current_chunk.strip())
-        
-    final_chunks = []
-    for c in chunks:
-        if len(c) <= max_chunk_len:
-            final_chunks.append(c)
-        else:
-            for idx in range(0, len(c), max_chunk_len):
-                sub = c[idx:idx+max_chunk_len]
-                if sub.strip():
-                    final_chunks.append(sub.strip())
-                
-    return final_chunks
 
 
 class DeepSeekAPI:
@@ -220,7 +181,7 @@ class DeepSeekAPI:
             raise e
 
     @retry_with_backoff(max_retries=2)
-    def transcribe_audio(self, audio_bytes: bytes) -> str:
+    def transcribe_audio(self, audio_bytes: bytes, audio_format: Optional[str] = None) -> str:
         """Transcribe audio with fallback support for multiple providers."""
         global STT_CACHE
         
@@ -228,8 +189,9 @@ class DeepSeekAPI:
             print("[DEBUG] [STT] Audio too short or empty, skipping.")
             return ""
 
-        # 1. Preprocess the audio for better recognition
-        processed_audio = preprocess_audio(audio_bytes)
+        fmt = audio_format or detect_audio_format(audio_bytes)
+        # 1. Preprocess the audio for better recognition (WAV only; non-WAV passes through)
+        processed_audio = preprocess_audio(audio_bytes, audio_format=fmt)
         if not processed_audio:
             print("[DEBUG] [STT] Preprocessing returned empty (likely silent), skipping.")
             return ""
@@ -286,7 +248,7 @@ class DeepSeekAPI:
                 client = OpenAI(api_key=provider["key"], base_url=provider.get("url"))
                 
                 audio_file = io.BytesIO(processed_audio)
-                audio_file.name = "audio.wav"
+                audio_file.name = f"audio.{fmt}"
                 
                 # Use Chinese language hint for better recognition
                 transcript = client.audio.transcriptions.create(
@@ -777,9 +739,9 @@ class DoubaoAPI:
             return None
         return self.unified_text_chat(user_text)
 
-    def transcribe_audio(self, audio_bytes: bytes) -> str:
+    def transcribe_audio(self, audio_bytes: bytes, audio_format: Optional[str] = None) -> str:
         """Transcribe audio using high-speed STT providers (SiliconFlow SenseVoiceSmall / faster-whisper)."""
-        return DeepSeekAPI.get_instance().transcribe_audio(audio_bytes)
+        return DeepSeekAPI.get_instance().transcribe_audio(audio_bytes, audio_format=audio_format)
 
     def unified_text_chat(
         self,
@@ -960,91 +922,6 @@ class ReplicateAPI:
             raise RuntimeError(f"Replicate API Error (Image Gen): {e}")
 
 
-class IdeogramAPI:
-    _instance = None
-
-    @classmethod
-    def get_instance(cls):
-        if cls._instance is None:
-            cls._instance = cls()
-        return cls._instance
-
-    def __init__(self):
-        self.api_key = IDEOGRAM_API_KEY
-        self.base_url = "https://api.ideogram.ai/v1"
-
-    @retry_with_backoff(max_retries=1)
-    def generate_image(self, prompt: str, seed: Optional[int] = None, protagonist: Optional[str] = None, ref_image: Optional[str] = None, aspect_ratio: str = "1:1", num_images: int = 1, style: str = "default") -> Optional[List[str]]:
-        if not self.api_key:
-            return None
-
-        char_context = f"Main character: {protagonist}. " if protagonist else ""
-        style_prompts = {
-            "cartoon": "Line art artistic cartoon work, black and white, coloring book style.",
-            "realistic": "Realistic sketch, highly detailed line art, black and white, pencil sketch style.",
-            "watercolor": "Watercolor style line art, black and white ink wash, expressive brush strokes.",
-            "default": "Simple black and white line art, 1-bit color style, binary image."
-        }
-        style_keywords = style_prompts.get(style.lower(), style_prompts["default"])
-
-        constraints = "Pure white background. No text, letters, logos, shading, gradients, or gray tones."
-        full_prompt = f"{style_keywords} {char_context}Scenario: {prompt}. {constraints}"
-        url = f"{self.base_url}/ideogram-v4/generate"
-
-        resolution_by_aspect_ratio = {
-            "1:1": "2048x2048",
-            "16:9": "2304x1296",
-            "9:16": "1296x2304",
-            "4:3": "2304x1728",
-            "3:4": "1728x2304",
-        }
-        resolution = resolution_by_aspect_ratio.get(aspect_ratio, "2048x2048")
-
-        if ref_image:
-            print("[WARNING] [IDEOGRAM] V4 text generation does not use style references; ignoring ref_image.")
-
-        # V4 requires multipart/form-data even for text-only generation. Using
-        # `(None, value)` parts makes requests encode scalar fields as multipart.
-        multipart_fields = [
-            ("text_prompt", (None, full_prompt)),
-            ("resolution", (None, resolution)),
-            ("rendering_speed", (None, "DEFAULT")),
-        ]
-        response = requests.post(
-            url,
-            headers={"Api-Key": self.api_key},
-            files=multipart_fields,
-            timeout=45,
-        )
-
-        if response.status_code == 200:
-            result = response.json()
-            if result.get("data") and len(result["data"]) > 0:
-                return [item["url"] for item in result["data"]]
-            return None
-        else:
-            error_msg = f"Ideogram API Error: {response.status_code} {response.text}"
-            print(error_msg)
-            raise RuntimeError(error_msg)
-
-
-def get_image_cache_key(prompt, seed, protagonist, ref_image, aspect_ratio, num_images, style, preferred_engine):
-    key_parts = [
-        str(prompt),
-        str(seed),
-        str(protagonist),
-        str(aspect_ratio),
-        str(num_images),
-        str(style),
-        str(preferred_engine)
-    ]
-    if ref_image:
-        key_parts.append(hashlib.md5(ref_image.encode('utf-8')).hexdigest())
-    
-    key_str = "|".join(key_parts)
-    return hashlib.md5(key_str.encode('utf-8')).hexdigest()
-
-
 def generate_image_with_fallback(prompt: str, seed: Optional[int] = None, protagonist: Optional[str] = None, ref_image: Optional[str] = None, aspect_ratio: str = "1:1", num_images: int = 1, style: str = "default", preferred_engine: Optional[str] = None, skip_cache: bool = False) -> Dict[str, Any]:
     global IMAGE_CACHE
     cache_key = get_image_cache_key(prompt, seed, protagonist, ref_image, aspect_ratio, num_images, style, preferred_engine)
@@ -1058,13 +935,18 @@ def generate_image_with_fallback(prompt: str, seed: Optional[int] = None, protag
         print(f"Cache hit for prompt: '{prompt}'.")
         return {
             "urls": entry.get("urls", []),
-            "metadata": entry.get("metadata", [None] * len(entry.get("urls", [])))
+            "metadata": entry.get("metadata", [None] * len(entry.get("urls", []))),
+            "engine": entry.get("engine"),
         }
 
-    engines = ["doubao", "ideogram", "replicate"]
-    if preferred_engine in engines:
-        engines.remove(preferred_engine)
-        engines.insert(0, preferred_engine)
+    engines = [e for e in IMAGE_ENGINE_ORDER if e in ("ideogram", "doubao", "replicate")]
+    if not engines:
+        engines = ["ideogram", "doubao"]
+    if preferred_engine:
+        pref = preferred_engine.lower()
+        if pref in engines:
+            engines.remove(pref)
+        engines.insert(0, pref)
 
     errors = []
     for engine in engines:
@@ -1119,48 +1001,4 @@ def generate_image_with_fallback(prompt: str, seed: Optional[int] = None, protag
             print(f"[WARNING] Image generation failed ({message}); trying next provider.")
 
     return {"urls": None, "metadata": None, "error": "; ".join(errors)}
-
-
-class VoiceInteractionService:
-    _instance = None
-
-    @classmethod
-    def get_instance(cls):
-        if cls._instance is None:
-            cls._instance = cls()
-        return cls._instance
-
-    def __init__(self):
-        self._buffers = {}  # Dict[str, io.BytesIO]
-        self._last_logged_size = {}  # Dict[str, int]
-
-    def get_buffer(self, device_token: str) -> io.BytesIO:
-        if device_token not in self._buffers:
-            self._buffers[device_token] = io.BytesIO()
-        return self._buffers[device_token]
-
-    def clear_buffer(self, device_token: str):
-        self._buffers[device_token] = io.BytesIO()
-        self._last_logged_size[device_token] = 0
-
-    def append_chunk(self, device_token: str, chunk: bytes):
-        buf = self.get_buffer(device_token)
-        is_first = buf.tell() == 0
-        buf.write(chunk)
-        
-        current_size = buf.tell()
-        last_size = self._last_logged_size.get(device_token, 0)
-        
-        if is_first:
-            print(f"[DEBUG] [VoiceInteractionService] Started buffering voice stream for token {device_token[:5]}***. First chunk: {len(chunk)} bytes.")
-            self._last_logged_size[device_token] = current_size
-        elif current_size - last_size >= 512 * 1024:
-            print(f"[DEBUG] [VoiceInteractionService] Buffered {current_size} bytes total (passed 512KB milestone) for token {device_token[:5]}***.")
-            self._last_logged_size[device_token] = current_size
-
-    def get_full_audio(self, device_token: str) -> bytes:
-        buf = self.get_buffer(device_token)
-        data = buf.getvalue()
-        print(f"[DEBUG] [VoiceInteractionService] Finished buffering. Total size compiled: {len(data)} bytes for token {device_token[:5]}***.")
-        return data
 

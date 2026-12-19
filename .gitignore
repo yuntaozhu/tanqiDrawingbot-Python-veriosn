@@ -1,0 +1,24 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Python & Virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+test_venv/
+get-pip.py
+.pytest_cache/
+
+# Runtime Data & Caches
+app_history.db
+*.db-journal
+*_cache.json
+*.tmp
+
+# Patches & Logs
+*.patch
+*.log

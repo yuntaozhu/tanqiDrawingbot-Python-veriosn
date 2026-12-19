@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 import time
 from fastapi import APIRouter, HTTPException
@@ -5,7 +6,9 @@ from src.schemas import GenerateRequest, FeedbackRequest
 from src.crud import save_history_to_db, save_feedback_to_db, get_history_from_db
 from src.services import ReplicateAPI, generate_image_with_fallback
 from src.utils import process_line_art_image, get_raw_bitmap_hex, get_embedded_bitmap, get_image_metadata
+from src.logger import setup_logger
 
+logger = setup_logger("routes.general")
 router = APIRouter()
 
 @router.get("/health")
@@ -16,48 +19,60 @@ async def health_check():
 async def generate_drawing(req: GenerateRequest):
     replicate_api = ReplicateAPI.get_instance()
     
-    # 1. Translate prompt
-    try:
-        english_prompt = replicate_api.generate_text(f"Translate the following text into English. Output ONLY the English translation, no other text. Text: {req.prompt}")
-    except PermissionError as e:
-        raise HTTPException(status_code=401, detail=str(e))
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-    except Exception as e:
-        print(f"Translation failed: {e}")
-        english_prompt = req.prompt
-        
-    # 2. Extract protagonist if not provided
-    protagonist = req.protagonist
-    if not protagonist:
+    # 1-3. Run translation, protagonist extraction, and title generation concurrently
+    async def _translate_prompt():
+        try:
+            return await asyncio.to_thread(
+                replicate_api.generate_text,
+                f"Translate the following text into English. Output ONLY the English translation, no other text. Text: {req.prompt}",
+            )
+        except (PermissionError, ValueError):
+            raise
+        except Exception as e:
+            logger.warning(f"Translation failed: {e}")
+            return req.prompt
+
+    async def _extract_protagonist():
+        if req.protagonist:
+            return req.protagonist
         sys_prompt = f"从以下描述中提取主角。要求：1. 必须是纯中文词汇。2. 必须是幼儿易懂的极简词汇（如：小兔子、红赛车、大恐龙）。3. 严禁包含任何英文字符或拼音。描述：{req.prompt}"
         try:
-            protagonist = replicate_api.generate_text(sys_prompt)
-        except PermissionError as e:
-            raise HTTPException(status_code=401, detail=str(e))
-        except ValueError as e:
-            raise HTTPException(status_code=422, detail=str(e))
+            return await asyncio.to_thread(replicate_api.generate_text, sys_prompt)
+        except (PermissionError, ValueError):
+            raise
         except Exception as e:
-            print(f"Protagonist extraction failed: {e}")
-            protagonist = None
-        
-    # 3. Summarize prompt
-    title_prompt = f"请将绘画描述总结为一个幼儿标题。要求：1. 必须是2-5个字的极简中文词汇，适合3岁幼儿（如：漂亮小鱼、开心小熊）。2. 严禁出现任何英文单词、字母或拼音。3. 在标题开头或结尾增加一个匹配的表情符号(Emoji)。描述内容：{req.prompt}"
+            logger.warning(f"Protagonist extraction failed: {e}")
+            return None
+
+    async def _summarize_title():
+        title_prompt = f"请将绘画描述总结为一个幼儿标题。要求：1. 必须是2-5个字的极简中文词汇，适合3岁幼儿（如：漂亮小鱼、开心小熊）。2. 严禁出现任何英文单词、字母或拼音。3. 在标题开头或结尾增加一个匹配的表情符号(Emoji)。描述内容：{req.prompt}"
+        try:
+            return (await asyncio.to_thread(replicate_api.generate_text, title_prompt)) or "🎨 奇妙画作"
+        except (PermissionError, ValueError):
+            raise
+        except Exception as e:
+            logger.warning(f"Title generation failed: {e}")
+            return "🎨 奇妙画作"
+
     try:
-        title = replicate_api.generate_text(title_prompt) or "🎨 奇妙画作"
+        english_prompt, protagonist, title = await asyncio.gather(
+            _translate_prompt(),
+            _extract_protagonist(),
+            _summarize_title(),
+        )
     except PermissionError as e:
         raise HTTPException(status_code=401, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
-    except Exception as e:
-        print(f"Title generation failed: {e}")
-        title = "🎨 奇妙画作"
     
     # Translate protagonist
     english_protagonist = protagonist
     if protagonist and any('\u4e00' <= char <= '\u9fa5' for char in protagonist):
         try:
-            translated = replicate_api.generate_text(f"Translate the following text into English. Output ONLY the English translation, no other text. Text: {protagonist}")
+            translated = await asyncio.to_thread(
+                replicate_api.generate_text,
+                f"Translate the following text into English. Output ONLY the English translation, no other text. Text: {protagonist}",
+            )
             if translated:
                 english_protagonist = translated
         except PermissionError as e:
@@ -65,10 +80,11 @@ async def generate_drawing(req: GenerateRequest):
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e))
         except Exception as e:
-            print(f"Protagonist translation failed: {e}")
+            logger.warning(f"Protagonist translation failed: {e}")
 
     # 4. Generate Image
-    result = generate_image_with_fallback(
+    result = await asyncio.to_thread(
+        generate_image_with_fallback,
         english_prompt, 
         req.seed, 
         english_protagonist, 
@@ -129,7 +145,7 @@ async def generate_drawing(req: GenerateRequest):
         "metadata": image_metadata if req.include_metadata else None,
         "timestamp": time.time()
     }
-    save_history_to_db(history_entry)
+    await asyncio.to_thread(save_history_to_db, history_entry)
     
     return {
         "generationId": generation_id,
@@ -144,7 +160,7 @@ async def generate_drawing(req: GenerateRequest):
     }
 
 @router.post("/api/feedback")
-async def submit_feedback(req: FeedbackRequest):
+def submit_feedback(req: FeedbackRequest):
     feedback_entry = {
         "generation_id": req.generation_id,
         "rating": req.rating,
@@ -156,5 +172,5 @@ async def submit_feedback(req: FeedbackRequest):
     return {"success": True, "message": "Feedback received"}
 
 @router.get("/api/history")
-async def get_history(limit: int = 50):
+def get_history(limit: int = 50):
     return get_history_from_db(limit)

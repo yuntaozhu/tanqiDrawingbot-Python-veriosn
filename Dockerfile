@@ -1,7 +1,29 @@
 # ==========================================
-# Production-Grade Single-Stage Dockerfile for TanQi Drawing Bot
+# Multi-Stage Production Dockerfile for TanQi Drawing Bot
 # ==========================================
-FROM python:3.13-slim
+FROM python:3.13-slim AS builder
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+RUN python -m venv /app/.venv && \
+    /app/.venv/bin/pip install --no-cache-dir --upgrade pip
+
+COPY requirements.txt .
+RUN /app/.venv/bin/pip install --no-cache-dir -r requirements.txt
+
+# ==========================================
+# Runtime Stage (lean image without build-essential)
+# ==========================================
+FROM python:3.13-slim AS runtime
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -10,38 +32,26 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PORT=3000 \
     DEBIAN_FRONTEND=noninteractive
 
-# Install system dependencies including OpenCV runtime libraries, build-essential, and curl
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
     libsm6 \
     libxext6 \
-    libxrender-dev \
+    libxrender1 \
     libgl1 \
     libglib2.0-0 \
+    ffmpeg \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Create virtual environment and install dependencies as root
-RUN python -m venv /app/.venv && \
-    /app/.venv/bin/pip install --no-cache-dir --upgrade pip
-
-COPY requirements.txt .
-RUN /app/.venv/bin/pip install --no-cache-dir -r requirements.txt
-
-# Copy application source code (excluding items matched by .dockerignore)
+COPY --from=builder /app/.venv /app/.venv
 COPY . .
 
-# Create non-root user (uid 1000) for security
 RUN groupadd -g 1000 appgroup && \
-    useradd -r -u 1000 -g appgroup -d /app -s /sbin/nologin appuser
-
-# Set perfect execution and ownership permissions for all files and virtual environment binaries
-RUN chmod -R 755 /app/.venv && \
+    useradd -r -u 1000 -g appgroup -d /app -s /sbin/nologin appuser && \
+    chmod -R 755 /app/.venv && \
     chown -R appuser:appgroup /app
 
-# Switch to non-root user for execution
 USER appuser
 
 EXPOSE 3000

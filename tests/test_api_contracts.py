@@ -1,0 +1,68 @@
+import unittest
+from unittest.mock import patch, MagicMock
+
+try:
+    from fastapi.testclient import TestClient
+    from src.main import app
+    HAS_FASTAPI = True
+except ImportError:
+    HAS_FASTAPI = False
+
+
+@unittest.skipUnless(HAS_FASTAPI, "fastapi runtime dependencies not installed")
+class TestApiContracts(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app)
+
+    def test_admin_requires_auth(self):
+        resp = self.client.get("/api/admin/reports/test-device")
+        self.assertIn(resp.status_code, (403, 503))
+
+    def test_device_draw_requires_token(self):
+        resp = self.client.post("/api/device/v1/draw", json={"prompt": "一只小猫"})
+        self.assertEqual(resp.status_code, 401)
+
+    @patch("src.routes.device.generate_image_with_fallback")
+    def test_device_draw_for_course_player(self, mock_gen):
+        mock_gen.return_value = {
+            "urls": ["https://example.com/cat.png"],
+            "metadata": [None],
+            "engine": "ideogram",
+        }
+        resp = self.client.post(
+            "/api/device/v1/draw",
+            json={"prompt": "一只小猫"},
+            headers={"x-device-token": "course-player-01"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["success"])
+        self.assertEqual(body["image_url"], "https://example.com/cat.png")
+        self.assertEqual(body["url"], "https://example.com/cat.png")
+        self.assertEqual(body["engine"], "ideogram")
+
+    @patch("src.routes.device.process_llm_interaction")
+    def test_device_voice_webm_for_tqrobot(self, mock_process):
+        mock_process.return_value = {
+            "text_response": "好的，我来跳个舞！",
+            "action": {"type": "robot", "robot_command": {"command": "dance"}},
+            "audio_base64": "dGVzdA==",
+        }
+        # EBML header for WebM + dummy payload
+        webm_bytes = b"\x1a\x45\xdf\xa3" + b"\x00" * 64
+        resp = self.client.post(
+            "/api/device/v1/voice",
+            content=webm_bytes,
+            headers={
+                "x-device-token": "bumi-robot-01",
+                "Content-Type": "audio/webm",
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        mock_process.assert_called_once()
+        _, kwargs = mock_process.call_args
+        self.assertEqual(kwargs.get("audio_format"), "webm")
+
+
+if __name__ == "__main__":
+    unittest.main()

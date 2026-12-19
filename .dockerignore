@@ -1,4 +1,6 @@
 .venv/
+venv/
+test_venv/
 __pycache__/
 *.pyc
 *.pyo
@@ -6,7 +8,14 @@ __pycache__/
 .git/
 .github/
 .env
+.env.*
 app_history.db
+*_cache.json
+*.tmp
+*.patch
+get-pip.py
+tests/
+test_*.py
 node_modules/
 bun.lock
 package-lock.json

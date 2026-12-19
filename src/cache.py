@@ -1,12 +1,40 @@
 import json
 import os
 import re
+import threading
 from typing import Optional, Dict, Any
+from src.logger import setup_logger
+
+logger = setup_logger("cache")
 
 try:
     import redis
 except ImportError:
     redis = None
+
+_REDIS_INIT_LOCK = threading.Lock()
+_REDIS_INITIALIZED = False
+_SHARED_REDIS_CLIENT = None
+
+def get_shared_redis_client():
+    global _REDIS_INITIALIZED, _SHARED_REDIS_CLIENT
+    if _REDIS_INITIALIZED:
+        return _SHARED_REDIS_CLIENT
+    with _REDIS_INIT_LOCK:
+        if _REDIS_INITIALIZED:
+            return _SHARED_REDIS_CLIENT
+        redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+        if redis:
+            try:
+                r = redis.Redis.from_url(redis_url, socket_timeout=1)
+                r.ping()
+                _SHARED_REDIS_CLIENT = r
+                logger.info("[CACHE] Connected to Redis successfully (shared client).")
+            except Exception as e:
+                logger.info(f"[CACHE] Redis unavailable ({e}), using in-memory dict + file cache.")
+                _SHARED_REDIS_CLIENT = None
+        _REDIS_INITIALIZED = True
+        return _SHARED_REDIS_CLIENT
 
 CACHE_FILE = "asset_drawing_cache.json"
 
@@ -20,18 +48,8 @@ class DrawingCacheManager:
         return cls._instance
 
     def __init__(self):
-        self.redis_client = None
-        redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-        if redis:
-            try:
-                r = redis.Redis.from_url(redis_url, socket_timeout=1)
-                r.ping()
-                self.redis_client = r
-                print("[INFO] [CACHE] Connected to Redis successfully.")
-            except Exception as e:
-                print(f"[INFO] [CACHE] Redis unavailable ({e}), using in-memory dict + file cache.")
-                self.redis_client = None
-
+        self.redis_client = get_shared_redis_client()
+        self._lock = threading.Lock()
         self.memory_cache: Dict[str, Any] = {}
         self._load_file_cache()
 
@@ -45,11 +63,14 @@ class DrawingCacheManager:
                 print(f"[ERROR] [CACHE] Failed loading {CACHE_FILE}: {e}")
 
     def _save_file_cache(self):
-        try:
-            with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.memory_cache, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            print(f"[ERROR] [CACHE] Failed saving {CACHE_FILE}: {e}")
+        with self._lock:
+            try:
+                tmp_path = f"{CACHE_FILE}.tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(dict(self.memory_cache), f, ensure_ascii=False, indent=2)
+                os.replace(tmp_path, CACHE_FILE)
+            except Exception as e:
+                logger.error(f"[CACHE] Failed saving {CACHE_FILE}: {e}")
 
     def normalize_prompt(self, prompt: str) -> str:
         if not prompt:

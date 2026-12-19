@@ -27,4 +27,11 @@ class TTSRequest(BaseModel):
     voice: Optional[str] = Field("default", description="音色选择")
     speed: Optional[float] = Field(1.0, description="语速，范围 0.5-2.0")
 
+class DeviceDrawRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, description="绘画或线稿描述")
+    aspect_ratio: str = Field("1:1", description="画面比例")
+    style: str = Field("default", description="线稿风格: default/cartoon/realistic/watercolor")
+    seed: Optional[int] = Field(None, description="随机种子")
+    engine: Optional[str] = Field(None, description="指定生图引擎: ideogram/doubao")
+
 

@@ -5,7 +5,7 @@ from fastapi import APIRouter, Request, HTTPException, Response, Query, Body
 from fastapi.responses import StreamingResponse
 from typing import Optional
 from urllib.parse import unquote
-from src.schemas import ChatRequest, TTSRequest
+from src.schemas import ChatRequest, TTSRequest, DeviceDrawRequest
 from src.config import ARK_API_KEY, VOLC_REALTIME_API_KEY
 from src.crud import (
     get_print_jobs_from_db,
@@ -16,16 +16,29 @@ from src.crud import (
     get_jobs_for_scroll,
     queue_scroll_jobs,
 )
-from src.services import VoiceInteractionService, DoubaoAPI
+from src.services import VoiceInteractionService, DoubaoAPI, generate_image_with_fallback
 from src.business_logic import (
     process_llm_interaction, is_device_drawing, archive_after_print
 )
 from src.logger import setup_logger
 from src.conversation_crud import ConversationManager
-from src.utils import is_silent_wav_audio
+from src.utils import is_silent_wav_audio, detect_audio_format
 
 logger = setup_logger("routes.device")
 router = APIRouter()
+
+def _extract_device_token(request: Request) -> Optional[str]:
+    token = request.headers.get("x-device-token")
+    if token and token.strip():
+        return token.strip()
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        bearer = auth[7:].strip()
+        if bearer:
+            return bearer
+    elif auth.strip():
+        return auth.strip()
+    return None
 
 async def timeout_generator(gen, limit=20.0):
     try:
@@ -114,8 +127,9 @@ async def handle_voice(request: Request):
             logger.warning("[VOICE] Bad Request: empty or extremely small body")
             raise HTTPException(status_code=400, detail="Empty audio body received")
 
-        if is_silent_wav_audio(audio_bytes):
-            context = ConversationManager.get_conversation_context(token)
+        audio_format = detect_audio_format(audio_bytes, request.headers.get("content-type", ""))
+        if audio_format == "wav" and is_silent_wav_audio(audio_bytes):
+            context = await asyncio.to_thread(ConversationManager.get_conversation_context, token)
             has_history = bool((context or {}).get("message_history"))
             if not has_history:
                 logger.info("[VOICE] Silent WAV with no chat yet token=%s", token[:5] + "***")
@@ -124,17 +138,21 @@ async def handle_voice(request: Request):
                     detail="No audible speech detected. Please record again closer to the microphone.",
                 )
             logger.info("[VOICE] Silent WAV → context follow-up token=%s", token[:5] + "***")
-            res = await process_llm_interaction(audio_bytes, device_token=token, silent=True)
+            res = await process_llm_interaction(audio_bytes, device_token=token, silent=True, audio_format=audio_format)
             return res
 
-        res = await process_llm_interaction(audio_bytes, device_token=token)
+        res = await process_llm_interaction(audio_bytes, device_token=token, audio_format=audio_format)
         logger.debug(f"[VOICE] Response generated: {res.get('text_response')[:50]}...")
         return res
+    except ValueError as e:
+        raise HTTPException(status_code=413, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"[VOICE] Server Error during processing: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Voice processing failed")
+    finally:
+        voice_service.clear_buffer(token)
 
 @router.get("/api/device/v1/drawings/ready")
 async def get_ready_drawings(request: Request):
@@ -145,8 +163,10 @@ async def get_ready_drawings(request: Request):
     token = request.headers.get("x-device-token")
     if not token:
         raise HTTPException(status_code=401, detail="Unauthorized")
-    drawings = get_ready_drawings_from_db(device_token=token)
-    context = ConversationManager.get_conversation_context(token)
+    drawings, context = await asyncio.gather(
+        asyncio.to_thread(get_ready_drawings_from_db, device_token=token),
+        asyncio.to_thread(ConversationManager.get_conversation_context, token),
+    )
     return {
         "has_drawing": bool(drawings),
         "generating": is_device_drawing(token),
@@ -158,7 +178,7 @@ async def get_ready_drawings(request: Request):
     }
 
 @router.get("/api/device/v1/print-jobs")
-async def get_print_jobs(request: Request):
+def get_print_jobs(request: Request):
     """
     Only returns jobs the user has confirmed via POST .../print (status=queued).
     Ready preview drawings are NOT returned here — use GET /drawings/ready.
@@ -167,13 +187,13 @@ async def get_print_jobs(request: Request):
     ua = request.headers.get("user-agent")
     
     if not token:
-        print(f"[WARNING] [CONN] Unauthorized polling attempt from UA: {ua}")
+        logger.warning(f"[CONN] Unauthorized polling attempt from UA: {ua}")
         raise HTTPException(status_code=401, detail="Unauthorized")
         
     jobs = get_print_jobs_from_db(device_token=token, status="queued")
     if jobs:
         job = jobs[0]
-        print(f"[DEBUG] [PRINT] Queued job for device: {job.get('job_id')} prompt='{job.get('prompt')}'")
+        logger.debug(f"[PRINT] Queued job for device: {job.get('job_id')} prompt='{job.get('prompt')}'")
         return {
             "has_job": True,
             **job
@@ -181,7 +201,7 @@ async def get_print_jobs(request: Request):
     return {"has_job": False}
 
 @router.post("/api/device/v1/print-jobs/{job_id}/print")
-async def confirm_print_job(job_id: str, request: Request):
+def confirm_print_job(job_id: str, request: Request):
     """
     User tapped the Print button on screen.
     Marks the ready drawing as queued and returns payload for the device printer.
@@ -206,16 +226,16 @@ async def confirm_print_job(job_id: str, request: Request):
 async def complete_print_job(job_id: str, request: Request):
     token = request.headers.get("x-device-token")
     ua = request.headers.get("user-agent")
-    print(f"[DEBUG] [CONN] Complete job request: {job_id} from UA: {ua}, Token: {token[:5] if token else 'None'}***")
+    logger.debug(f"[CONN] Complete job request: {job_id} from UA: {ua}, Token: {token[:5] if token else 'None'}***")
     
     if not token:
-        print(f"[WARNING] [CONN] Unauthorized complete job attempt for {job_id}")
+        logger.warning(f"[CONN] Unauthorized complete job attempt for {job_id}")
         raise HTTPException(status_code=401, detail="Unauthorized")
         
     try:
-        job = get_print_job_by_id(job_id)
-        delete_print_job_from_db(job_id)
-        print(f"[DEBUG] [PRINT] Job {job_id} marked as complete and deleted.")
+        job = await asyncio.to_thread(get_print_job_by_id, job_id)
+        await asyncio.to_thread(delete_print_job_from_db, job_id)
+        logger.debug(f"[PRINT] Job {job_id} marked as complete and deleted.")
         asyncio.create_task(archive_after_print(token, job))
         return {
             "success": True,
@@ -224,7 +244,7 @@ async def complete_print_job(job_id: str, request: Request):
             "status": "finished"
         }
     except Exception as e:
-        print(f"[ERROR] [PRINT] Failed to complete job {job_id}: {e}")
+        logger.error(f"[PRINT] Failed to complete job {job_id}: {e}")
         raise HTTPException(status_code=500, detail="Failed to delete job from database")
 
 
@@ -248,7 +268,7 @@ async def tts_post_endpoint(req: TTSRequest, request: Request):
         voice_config = "一位温柔、知性、亲切的幼儿园女老师"
         
     try:
-        audio_bytes = doubao.generate_speech_bytes(text, voice_name=voice_config)
+        audio_bytes = await asyncio.to_thread(doubao.generate_speech_bytes, text, voice_name=voice_config)
         if not audio_bytes:
             raise HTTPException(status_code=500, detail="TTS generation returned empty audio")
 
@@ -298,7 +318,7 @@ async def tts_get_endpoint(
         voice_config = "一位温柔、知性、亲切的幼儿园女老师"
 
     try:
-        audio_bytes = doubao.generate_speech_bytes(decoded_text, voice_name=voice_config)
+        audio_bytes = await asyncio.to_thread(doubao.generate_speech_bytes, decoded_text, voice_name=voice_config)
         if not audio_bytes:
             raise HTTPException(status_code=500, detail="TTS GET Error: returned empty audio")
 
@@ -321,7 +341,7 @@ async def tts_get_endpoint(
 
 @router.get("/api/device/v1/conversation-history")
 @router.get("/api/v1/conversation-history")
-async def get_conversation_history(
+def get_conversation_history(
     request: Request,
     limit: int = Query(20, ge=1, le=100)
 ):
@@ -364,12 +384,50 @@ async def reset_conversation(request: Request):
         raise HTTPException(status_code=500, detail="Failed to reset conversation context")
 
 
+@router.post("/api/device/v1/draw")
+async def device_draw(req: DeviceDrawRequest, request: Request):
+    """Direct line-art drawing endpoint for TQ-course-player (DoubaoImageApiService)."""
+    token = _extract_device_token(request)
+    if not token:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    prompt = req.prompt.strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="Prompt cannot be empty")
+    try:
+        result = await asyncio.to_thread(
+            generate_image_with_fallback,
+            prompt=prompt,
+            seed=req.seed,
+            aspect_ratio=req.aspect_ratio,
+            num_images=1,
+            style=req.style,
+            preferred_engine=req.engine,
+        )
+        urls = result.get("urls") or []
+        if not urls:
+            raise HTTPException(status_code=502, detail="Image generation returned no URL")
+        image_url = urls[0]
+        return {
+            "success": True,
+            "image_url": image_url,
+            "url": image_url,
+            "engine": result.get("engine"),
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[DEVICE_DRAW] Failed for token={token[:5]}***: {e}")
+        raise HTTPException(status_code=502, detail="Image generation failed")
+
+
 @router.get("/api/device/v1/realtime-config")
 @router.get("/api/v1/realtime-config")
 async def get_realtime_config(request: Request):
-    token = request.headers.get("x-device-token") or request.headers.get("authorization")
+    token = _extract_device_token(request)
     if not token:
         raise HTTPException(status_code=401, detail="x-device-token header is required")
+    if not VOLC_REALTIME_API_KEY:
+        raise HTTPException(status_code=503, detail="Realtime voice service is not configured")
     
     # NEW CONSOLE (API Key method) - Seeduplex full-duplex realtime dialogue
     return {
@@ -384,7 +442,7 @@ async def get_realtime_config(request: Request):
 
 
 @router.post("/api/device/v1/scrolls/new")
-async def start_new_scroll(request: Request):
+def start_new_scroll(request: Request):
     """Open a new related-image scroll (shared seed). Does not reset conversation."""
     token = request.headers.get("x-device-token")
     if not token:
@@ -397,7 +455,7 @@ async def start_new_scroll(request: Request):
 
 
 @router.get("/api/device/v1/scrolls/current")
-async def get_current_scroll(request: Request):
+def get_current_scroll(request: Request):
     token = request.headers.get("x-device-token")
     if not token:
         raise HTTPException(status_code=401, detail="Unauthorized")
@@ -413,7 +471,7 @@ async def get_current_scroll(request: Request):
 
 
 @router.post("/api/device/v1/scrolls/{scroll_id}/print")
-async def print_scroll(scroll_id: str, request: Request):
+def print_scroll(scroll_id: str, request: Request):
     """Queue every ready drawing on this scroll for thermal print, in seq order. No auto-print."""
     token = request.headers.get("x-device-token")
     if not token:

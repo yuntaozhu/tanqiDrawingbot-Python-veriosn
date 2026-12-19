@@ -1,13 +1,17 @@
 import json
+import threading
 import time
 from typing import List, Dict, Any, Optional
 from sqlalchemy import func
 from src.database import SessionLocal
+from src.logger import setup_logger
 from src.models import (
     GenerationHistoryDB, FeedbackDB, PrintJobDB, PsychVectorDB, DeviceSettingsDB
 )
 
+logger = setup_logger("crud")
 _scroll_seq_cursor = {}
+_scroll_seq_lock = threading.Lock()
 
 def save_history_to_db(entry: Dict[str, Any]):
     db = SessionLocal()
@@ -32,7 +36,7 @@ def save_history_to_db(entry: Dict[str, Any]):
         db.add(db_entry)
         db.commit()
     except Exception as e:
-        print(f"Error saving history to DB: {e}")
+        logger.error(f"Error saving history to DB: {e}")
         db.rollback()
     finally:
         db.close()
@@ -62,7 +66,7 @@ def get_history_from_db(limit: int = 50) -> List[Dict[str, Any]]:
             for e in entries
         ]
     except Exception as e:
-        print(f"Error getting history from DB: {e}")
+        logger.error(f"Error getting history from DB: {e}")
         return []
     finally:
         db.close()
@@ -80,7 +84,7 @@ def save_feedback_to_db(entry: Dict[str, Any]):
         db.add(db_entry)
         db.commit()
     except Exception as e:
-        print(f"Error saving feedback to DB: {e}")
+        logger.error(f"Error saving feedback to DB: {e}")
         db.rollback()
     finally:
         db.close()
@@ -114,9 +118,9 @@ def save_print_job_to_db(job: Dict[str, Any]):
                 PrintJobDB.job_id != job["job_id"],
             ).delete(synchronize_session=False)
         db.commit()
-        print(f"[DEBUG] [DB] Saved drawing job {job['job_id']} status={status} token={token}")
+        logger.debug(f"[DB] Saved drawing job {job['job_id']} status={status} token={token}")
     except Exception as e:
-        print(f"Error saving print job to DB: {e}")
+        logger.error(f"Error saving print job to DB: {e}")
         db.rollback()
     finally:
         db.close()
@@ -137,25 +141,49 @@ def _job_to_dict(j: PrintJobDB) -> Dict[str, Any]:
 
 
 def allocate_scroll_seq(scroll_id: str) -> int:
-    """Monotonic seq for images on one scroll, including in-flight jobs not yet saved."""
+    """Monotonic seq for images on one scroll, multi-worker safe via Redis when available."""
     db = SessionLocal()
     db_next = 0
     try:
         max_seq = db.query(func.max(PrintJobDB.seq)).filter(PrintJobDB.scroll_id == scroll_id).scalar()
         db_next = (max_seq if max_seq is not None else -1) + 1
     except Exception as e:
-        print(f"[DEBUG] [DB] allocate_scroll_seq fallback: {e}")
+        logger.debug(f"[DB] allocate_scroll_seq fallback: {e}")
         db_next = 0
     finally:
         db.close()
-    mem = _scroll_seq_cursor.get(scroll_id, db_next)
-    seq = max(db_next, mem)
-    _scroll_seq_cursor[scroll_id] = seq + 1
-    return seq
+
+    try:
+        from src.cache import get_shared_redis_client
+        r = get_shared_redis_client()
+        if r is not None:
+            key = f"scroll_seq:{scroll_id}"
+            r.setnx(key, db_next - 1)
+            seq = int(r.incr(key))
+            if seq < db_next:
+                r.set(key, db_next)
+                seq = db_next
+            return seq
+    except Exception as e:
+        logger.debug(f"[DB] Redis scroll_seq fallback to local lock: {e}")
+
+    with _scroll_seq_lock:
+        mem = _scroll_seq_cursor.get(scroll_id, db_next)
+        seq = max(db_next, mem)
+        _scroll_seq_cursor[scroll_id] = seq + 1
+        return seq
 
 
 def reset_scroll_seq_cursor(scroll_id: str):
-    _scroll_seq_cursor[scroll_id] = 0
+    with _scroll_seq_lock:
+        _scroll_seq_cursor[scroll_id] = 0
+    try:
+        from src.cache import get_shared_redis_client
+        r = get_shared_redis_client()
+        if r is not None:
+            r.delete(f"scroll_seq:{scroll_id}")
+    except Exception:
+        pass
 
 
 def get_jobs_for_scroll(scroll_id: str, device_token: str = None, status: str = None) -> List[Dict[str, Any]]:
@@ -173,7 +201,7 @@ def get_jobs_for_scroll(scroll_id: str, device_token: str = None, status: str = 
         ))
         return [_job_to_dict(j) for j in jobs]
     except Exception as e:
-        print(f"Error getting scroll jobs: {e}")
+        logger.error(f"Error getting scroll jobs: {e}")
         return []
     finally:
         db.close()
@@ -204,7 +232,7 @@ def get_print_jobs_from_db(device_token: str = None, status: str = "queued") -> 
         jobs = q.order_by(PrintJobDB.timestamp.asc()).all()
         return [_job_to_dict(j) for j in jobs]
     except Exception as e:
-        print(f"Error getting print jobs from DB: {e}")
+        logger.error(f"Error getting print jobs from DB: {e}")
         return []
     finally:
         db.close()
@@ -271,9 +299,9 @@ def clear_legacy_auto_print_queue():
                 updated += 1
         if updated:
             db.commit()
-            print(f"[INFO] [DB] Reset {updated} print_jobs to status=ready (manual print only)")
+            logger.info(f"[DB] Reset {updated} print_jobs to status=ready (manual print only)")
     except Exception as e:
-        print(f"[WARNING] [DB] clear_legacy_auto_print_queue failed: {e}")
+        logger.warning(f"[DB] clear_legacy_auto_print_queue failed: {e}")
         db.rollback()
     finally:
         db.close()
@@ -293,27 +321,34 @@ def save_psych_vector(device_token: str, child_text: str, ai_response: str, embe
         )
         db.add(db_entry)
         db.commit()
-        print(f"[DEBUG] [DB] Successfully saved psych vector for token: {device_token}")
+        logger.debug(f"[DB] Successfully saved psych vector for token: {device_token}")
         
         # Invalidate cached psych profiles for this token to guarantee freshness
         from src.cache import PsychProfileCacheManager
         PsychProfileCacheManager.get_instance().invalidate(device_token)
     except Exception as e:
-        print(f"[ERROR] [DB] Failed to save psych vector: {e}")
+        logger.error(f"[DB] Failed to save psych vector: {e}")
         db.rollback()
     finally:
         db.close()
 
-def query_psych_vectors(device_token: str) -> List[Dict[str, Any]]:
+def query_psych_vectors(device_token: str, limit: int = 200) -> List[Dict[str, Any]]:
     from src.cache import PsychProfileCacheManager
     cache_mgr = PsychProfileCacheManager.get_instance()
     cached = cache_mgr.get_profiles(device_token)
     if cached is not None:
-        return cached
+        return cached[:limit] if limit else cached
 
     db = SessionLocal()
     try:
-        entries = db.query(PsychVectorDB).filter(PsychVectorDB.device_token == device_token).order_by(PsychVectorDB.timestamp.desc()).all()
+        q = (
+            db.query(PsychVectorDB)
+            .filter(PsychVectorDB.device_token == device_token)
+            .order_by(PsychVectorDB.timestamp.desc())
+        )
+        if limit and limit > 0:
+            q = q.limit(limit)
+        entries = q.all()
         results = [
             {
                 "id": e.id,
@@ -330,7 +365,7 @@ def query_psych_vectors(device_token: str) -> List[Dict[str, Any]]:
         cache_mgr.set_profiles(device_token, results)
         return results
     except Exception as e:
-        print(f"[ERROR] [DB] Failed to query psych vectors: {e}")
+        logger.error(f"[DB] Failed to query psych vectors: {e}")
         return []
     finally:
         db.close()

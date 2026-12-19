@@ -1,5 +1,7 @@
 from fastapi import FastAPI, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from src.config import CORS_ALLOW_ORIGINS
 from src.routes import router
 from src.logger import setup_logger
 
@@ -43,51 +45,48 @@ async def log_requests(request: Request, call_next):
     response.headers["X-Trace-ID"] = trace_id
     return response
 
+_allow_all_origins = "*" in CORS_ALLOW_ORIGINS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=["*"] if _allow_all_origins else CORS_ALLOW_ORIGINS,
+    allow_credentials=not _allow_all_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception(f"Unhandled error on {request.method} {request.url.path}: {exc}")
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
 @app.on_event("startup")
 async def startup_event():
     import asyncio
     import logging
-    
-    logger = logging.getLogger("uvicorn")
-    
-    async def run_startup_tasks_background():
+    from src.database import initialize_db_schema
+
+    startup_logger = logging.getLogger("uvicorn")
+    try:
+        initialize_db_schema()
+        startup_logger.info("[STARTUP] Database schema initialized successfully.")
+    except Exception as db_err:
+        startup_logger.error(f"[STARTUP] Database schema initialization failed: {db_err}")
+
+    async def run_cleanup_background():
         try:
-            logger.info("[STARTUP] Starting background database initialization...")
-            from src.database import initialize_db_schema
             loop = asyncio.get_running_loop()
-            
-            # 1. Run database schema initialization with 5s timeout
-            await asyncio.wait_for(
-                loop.run_in_executor(None, initialize_db_schema),
-                timeout=5.0
-            )
-            logger.info("[STARTUP] Database schema initialized successfully.")
-            
-            # 2. Run zero-vector cleanup with 5s timeout
-            logger.info("[STARTUP] Starting database zero-vector cleanup...")
             from src.crud import cleanup_zero_vectors_in_db
             await asyncio.wait_for(
                 loop.run_in_executor(None, cleanup_zero_vectors_in_db),
                 timeout=5.0
             )
-            logger.info("[STARTUP] Database cleanup completed.")
-            
+            startup_logger.info("[STARTUP] Database cleanup completed.")
         except asyncio.TimeoutError:
-            logger.warning("[STARTUP] Background startup task timed out!")
+            startup_logger.warning("[STARTUP] Background cleanup task timed out!")
         except Exception as task_err:
-            logger.error(f"[STARTUP] Error during background startup tasks: {task_err}")
+            startup_logger.error(f"[STARTUP] Error during background cleanup: {task_err}")
 
-    # Create the non-blocking task on the running event loop
-    asyncio.create_task(run_startup_tasks_background())
-    logger.info("[STARTUP] Non-blocking background startup tasks initiated. Server is ready.")
+    asyncio.create_task(run_cleanup_background())
 
 @app.get("/")
 async def root():

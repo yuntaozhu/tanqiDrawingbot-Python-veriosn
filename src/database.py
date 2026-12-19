@@ -1,9 +1,13 @@
+from contextlib import contextmanager
 from sqlalchemy import create_engine
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.exc import DatabaseError
 import os
 from src.config import DATABASE_URL
+from src.logger import setup_logger
+
+logger = setup_logger("database")
 
 if DATABASE_URL.startswith("sqlite"):
     engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
@@ -11,6 +15,19 @@ else:
     engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
+
+@contextmanager
+def get_db_session():
+    """Context manager for database sessions with automatic rollback and close."""
+    db = SessionLocal()
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 # To support backward compatibility for any existing imports from src.database
 # we import all models here.
@@ -47,13 +64,13 @@ def _migrate_print_jobs_columns():
             try:
                 with engine.begin() as conn:
                     conn.execute(text(stmt))
-                print(f"[INFO] [DB] Migration applied: {stmt}")
+                logger.info(f"[DB] Migration applied: {stmt}")
             except Exception as e:
                 msg = str(e).lower()
                 if "duplicate" in msg or "already exists" in msg or "exists" in msg:
                     pass
                 else:
-                    print(f"[DEBUG] [DB] Migration skip/fail ({stmt}): {e}")
+                    logger.debug(f"[DB] Migration skip/fail ({stmt}): {e}")
 
     _add_columns("print_jobs", [
         ("device_token", "ALTER TABLE print_jobs ADD COLUMN device_token VARCHAR"),
@@ -78,7 +95,7 @@ def _migrate_print_jobs_columns():
                     )
                 )
         except Exception as e:
-            print(f"[DEBUG] [DB] status backfill skip: {e}")
+            logger.debug(f"[DB] status backfill skip: {e}")
 
 def _ensure_db_initialized():
     global _db_initialized
@@ -91,24 +108,24 @@ def _ensure_db_initialized():
             Base.metadata.create_all(bind=engine)
             _migrate_print_jobs_columns()
         except Exception as e:
-            print(f"[WARNING] Database initialization encountered error: {e}. Attempting to recreate database...")
+            logger.warning(f"Database initialization encountered error: {e}. Attempting to recreate database...")
             engine.dispose()
             if DATABASE_URL.startswith("sqlite:///"):
                 db_path = DATABASE_URL.replace("sqlite:///", "")
                 if os.path.exists(db_path):
                     try:
                         os.remove(db_path)
-                        print(f"[INFO] Removed corrupted database file: {db_path}")
+                        logger.info(f"Removed corrupted database file: {db_path}")
                     except Exception as rm_err:
-                        print(f"[ERROR] Failed to remove db file: {rm_err}")
+                        logger.error(f"Failed to remove db file: {rm_err}")
             Base.metadata.create_all(bind=engine)
             _migrate_print_jobs_columns()
-            print("[INFO] Database recreated successfully.")
+            logger.info("Database recreated successfully.")
         try:
             from src.crud import clear_legacy_auto_print_queue
             clear_legacy_auto_print_queue()
         except Exception as e:
-            print(f"[DEBUG] [DB] clear_legacy_auto_print_queue skip: {e}")
+            logger.debug(f"[DB] clear_legacy_auto_print_queue skip: {e}")
         _db_initialized = True
 
 def initialize_db_schema():

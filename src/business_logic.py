@@ -163,168 +163,23 @@ def generate_growths_summary(device_token: str) -> Dict[str, Any]:
     }
 
 
-def parse_bool(val) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        return val.lower().strip() in ("true", "1", "yes", "y", "requires_drawing", "requires_painting")
-    if isinstance(val, (int, float)):
-        return bool(val)
-    return False
-
-
-def check_assistant_drawing_trigger(text: str) -> bool:
-    """Only true for clear AI promises that drawing has started (not invitations)."""
-    if not text:
-        return False
-    text_lower = text.lower()
-    # Invitation questions must NOT trigger drawing.
-    if any(q in text_lower for q in [
-        "你想画", "你要画", "画什么", "要不要画", "想不想画", "画出来呀", "画出来吗", "画出来不"
-    ]):
-        return False
-    direct_triggers = [
-        "我们一起来画", "我为你画", "我画了", "为你画了", "开始画",
-        "这就画", "这就给你画", "正在画", "准备画", "开始为你画",
-        "画好啦", "画好了", "马上画", "马上为你画", "马上帮你画", "帮宝贝画"
-    ]
-    return any(trig in text_lower for trig in direct_triggers)
-
-
-def _is_preview_lookback_request(user_text: str) -> bool:
-    """Child is asking where the previous drawing is — not a new draw command."""
-    if not user_text:
-        return False
-    lookback = [
-        "没看到", "看不到", "看不见", "哪里的画", "画呢", "画在哪",
-        "刚才的画", "刚刚的画", "画好了吗", "画好了没", "图片呢", "画出来了吗"
-    ]
-    return any(k in user_text for k in lookback)
-
-
-def _is_short_affirmation(user_text: str) -> bool:
-    """True only for short yes-answers, not greetings like 你好."""
-    if not user_text:
-        return False
-    trimmed = user_text.strip("。，！？.!? ～~、 ")
-    exact = {
-        "好", "好的", "好呀", "好啊", "好哦", "好嘞", "行", "行啊", "行呀",
-        "要", "要的", "要呀", "要啊", "想", "想画", "想要", "可以", "可以呀",
-        "嗯", "嗯嗯", "对", "对呀", "对啊", "是", "是的", "画吧", "画呀",
-        "画出来", "画一个", "画", "来吧", "喜欢"
-    }
-    if trimmed in exact:
-        return True
-    # Allow "好的呀" / "要画" style short replies (≤6 chars)
-    if len(trimmed) <= 6 and any(
-        trimmed.startswith(p) for p in ("好", "要", "想", "行", "对", "嗯", "画", "可以")
-    ):
-        return True
-    return False
-
-
-EXPLICIT_DRAW_KEYWORDS = [
-    "画画", "画一个", "画一只", "画一条", "画一张", "画一幅", "画一画",
-    "画一朵", "画一辆", "画一座", "画一只小",
-    "画只", "画张", "画条", "画个", "画出",
-    "想要画", "帮我画", "可以画", "想画", "给我画", "开始画",
-    "画出来", "画出来吧", "把它画出来", "再画",
-    "画小猫", "画小狗", "画小兔", "画小鱼", "画只小", "画条鱼", "画鱼", "一条小鱼",
-]
-
-COMPLETE_DRAW_PHRASES = {
-    "画出来", "画出来吧", "把它画出来", "开始画", "给我画", "帮我画",
-    "画画", "画一张", "画一幅", "画一画",
-}
-
-THINKING_TOKENS = {
-    "嗯", "啊", "呃", "额", "那个", "嗯嗯", "啊啊", "然后", "就是", "这个", "唔",
-}
-
-
-def _has_explicit_draw_intent(user_text: str) -> bool:
-    if not user_text:
-        return False
-    return any(kw in user_text for kw in EXPLICIT_DRAW_KEYWORDS)
-
-
-def _is_complete_draw_command(user_text: str) -> bool:
-    """True when the child wants to render the accumulated draft, with no new subject."""
-    if not user_text:
-        return False
-    trimmed = user_text.strip("。，！？.!? ～~、 ")
-    return trimmed in COMPLETE_DRAW_PHRASES
-
-
-def _is_thinking_utterance(user_text: str) -> bool:
-    if not user_text:
-        return True
-    trimmed = user_text.strip("。，！？.!? ～~、 ")
-    if not trimmed:
-        return True
-    return trimmed in THINKING_TOKENS or (len(trimmed) <= 2 and trimmed in THINKING_TOKENS)
-
-
-def _draft_subject(draft_prompt: str) -> str:
-    text = (draft_prompt or "").strip()
-    if not text:
-        return "它"
-    return text[:8]
-
-
-def _followup_question(draft_prompt: str, history: Optional[List[Dict[str, Any]]] = None) -> str:
-    """Ask one concrete question from the current draft — no extra LLM call."""
-    draft = (draft_prompt or "").strip()
-    color_marks = ("红", "黄", "蓝", "绿", "橙", "粉", "白", "黑", "紫", "彩色", "橘色", "金色")
-    place_marks = ("公园", "家里", "天上", "海里", "森林", "草地", "学校", "河边", "花园")
-    if draft:
-        subject = _draft_subject(draft)
-        if not any(c in draft for c in color_marks):
-            return f"{subject}是什么颜色的呀？"
-        if not any(p in draft for p in place_marks):
-            return f"{subject}在哪里玩呀？"
-        return f"那{subject}在干什么呢？想好了也可以说画出来。"
-    last_user = ""
-    for msg in reversed(history or []):
-        last_user = ((msg or {}).get("user_text") or "").strip()
-        if last_user:
-            break
-    if last_user:
-        snippet = last_user[:10]
-        return f"你刚说的「{snippet}」，再给小探宝讲一点好不好？"
-    return "想好了跟小探宝说呀，我们慢慢聊。"
-
-
-def _merge_draft_prompt(existing: str, incoming: str) -> str:
-    incoming = (incoming or "").strip()
-    existing = (existing or "").strip()
-    vague = {"", "画", "画画", "画出来", "好的", "好的画出来", "画出来吧"}
-    compact = incoming.replace("，", "").replace("。", "").replace(" ", "")
-    if incoming and compact not in vague:
-        return incoming[:80]
-    return existing
-
-
-def _is_print_intent(user_text: str) -> bool:
-    """Voice/text confirmation to print the latest ready drawing. Not a new draw."""
-    if not user_text:
-        return False
-    trimmed = user_text.strip("。，！？.!? ～~、 ")
-    if any(n in trimmed for n in ("不要打印", "别打印", "先不打印", "不用打印")):
-        return False
-    if "画" in trimmed and "打印" in trimmed:
-        return False
-    exact = {
-        "打印", "打印出来", "打印吧", "打印呀", "打印啊", "帮我打印", "打印这张",
-        "请打印", "出纸", "打出来", "印出来", "印一下", "我要打印",
-    }
-    if trimmed in exact:
-        return True
-    if any(k in trimmed for k in ("打印出来", "帮我打印", "打印这张", "打印一下")):
-        return True
-    if trimmed.endswith("打印") and len(trimmed) <= 8:
-        return True
-    return False
+from src.core.intent_heuristics import (
+    parse_bool,
+    check_assistant_drawing_trigger,
+    _is_preview_lookback_request,
+    _is_short_affirmation,
+    _has_explicit_draw_intent,
+    _is_complete_draw_command,
+    _is_thinking_utterance,
+    _draft_subject,
+    _followup_question,
+    _merge_draft_prompt,
+    _is_print_intent,
+    _extract_robot_command,
+    EXPLICIT_DRAW_KEYWORDS,
+    COMPLETE_DRAW_PHRASES,
+    THINKING_TOKENS,
+)
 
 
 def extract_drawing_subject(text: str, conversation_context: Optional[Dict] = None) -> str:
@@ -1039,7 +894,7 @@ async def _execute_drawing_with_fusion(
     epoch: int = 0,
 ) -> Optional[Dict[str, Any]]:
     """One square create-image from the accumulated draft. New draw replaces the previous ready job."""
-    context = ConversationManager.get_conversation_context(device_token)
+    context = await asyncio.to_thread(ConversationManager.get_conversation_context, device_token)
     if context is None:
         context = _default_conversation_context(device_token)
 
@@ -1148,6 +1003,7 @@ async def process_llm_interaction(
     api_key: str = None,
     device_token: str = None,
     silent: bool = False,
+    audio_format: Optional[str] = None,
 ) -> Dict[str, Any]:
     start_time = time.time()
     stt_duration = 0.0
@@ -1161,7 +1017,7 @@ async def process_llm_interaction(
     if not doubao.client:
         raise HTTPException(status_code=500, detail="ARK_API_KEY is not configured")
 
-    context = ConversationManager.get_conversation_context(device_token)
+    context = await asyncio.to_thread(ConversationManager.get_conversation_context, device_token)
     if context is None:
         context = _default_conversation_context(device_token)
 
@@ -1188,7 +1044,7 @@ async def process_llm_interaction(
             spoken = prompt_input if isinstance(prompt_input, str) else ""
             if isinstance(prompt_input, bytes):
                 stt_start = time.time()
-                spoken = await asyncio.to_thread(doubao.transcribe_audio, prompt_input)
+                spoken = await asyncio.to_thread(doubao.transcribe_audio, prompt_input, audio_format)
                 stt_duration = time.time() - stt_start
                 logger.info(f"[STT] Audio transcribed in {stt_duration:.2f}s. Result: '{spoken}'")
 
@@ -1240,7 +1096,7 @@ async def process_llm_interaction(
             print_action = None
             if _is_print_intent(user_text):
                 requires_drawing = False
-                print_action = _handle_voice_print(device_token)
+                print_action = await asyncio.to_thread(_handle_voice_print, device_token)
                 text_response = print_action.get("message") or text_response
             elif requires_drawing:
                 if _is_complete_draw_command(user_text) and draft_prompt:
@@ -1258,7 +1114,7 @@ async def process_llm_interaction(
                 f"Draw={requires_drawing} draft='{draft_prompt}'"
             )
 
-            voice_config = get_device_settings(device_token)
+            voice_config = await asyncio.to_thread(get_device_settings, device_token)
 
             tts_task = None
             tts_start = time.time()
@@ -1273,7 +1129,7 @@ async def process_llm_interaction(
                 asyncio.create_task(
                     _enqueue_background_drawing(fusion_input, device_token, text_response, drawing_prompt)
                 )
-                scroll_id, seed = ConversationManager.ensure_scroll(device_token)
+                scroll_id, seed = await asyncio.to_thread(ConversationManager.ensure_scroll, device_token)
                 action_preview = {
                     "type": "draw",
                     "status": "generating",
@@ -1282,6 +1138,14 @@ async def process_llm_interaction(
                     "scroll_id": scroll_id,
                     "seed": seed,
                 }
+            elif action_preview is None:
+                robot_cmd = _extract_robot_command(user_text)
+                if robot_cmd:
+                    action_preview = {
+                        "type": "robot",
+                        "robot_command": robot_cmd,
+                        **robot_cmd,
+                    }
 
             new_msg = {
                 "timestamp": time.time(),
@@ -1293,7 +1157,7 @@ async def process_llm_interaction(
             message_history.append(new_msg)
             context["message_history"] = message_history[-20:]
             context["draft_prompt"] = draft_prompt
-            ConversationManager.create_or_update_conversation_context(device_token, context)
+            await asyncio.to_thread(ConversationManager.create_or_update_conversation_context, device_token, context)
 
             audio_base64 = None
             if tts_task:
@@ -1336,7 +1200,7 @@ async def archive_after_print(device_token: str, job: Optional[Dict[str, Any]] =
     """Run embedding / psych archive only after the child finished printing."""
     if not device_token:
         return
-    context = ConversationManager.get_conversation_context(device_token) or {}
+    context = await asyncio.to_thread(ConversationManager.get_conversation_context, device_token) or {}
     history = context.get("message_history") or []
     parts = []
     for msg in history[-12:]:

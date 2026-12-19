@@ -6,6 +6,14 @@ load_dotenv()
 # App configuration
 PORT = int(os.getenv("PORT", "3000"))
 ADMIN_KEY = os.getenv("ADMIN_KEY")
+CORS_ALLOW_ORIGINS = [
+    o.strip() for o in os.getenv("CORS_ALLOW_ORIGINS", "*").split(",") if o.strip()
+] or ["*"]
+IMAGE_ENGINE_ORDER = [
+    e.strip().lower()
+    for e in os.getenv("IMAGE_ENGINE_ORDER", "ideogram,doubao").split(",")
+    if e.strip()
+] or ["ideogram", "doubao"]
 
 # DB URL
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./app_history.db")
@@ -55,20 +63,15 @@ EMBEDDING_MODEL_VISION = os.getenv("EMBEDDING_MODEL_VISION", "doubao-embedding-v
 EMBEDDING_MODEL_TEXT = os.getenv("EMBEDDING_MODEL_TEXT", "doubao-embedding-large-text-250515")
 
 # Volcengine Realtime Voice API config - New Console (API Key method)
-# CRITICAL: Must be set via Railway environment variables
-# New console uses unified API Key authentication
+# Set via environment variables (never hardcode secrets).
 VOLC_REALTIME_API_KEY = os.getenv("VOLC_REALTIME_API_KEY")
-
-if not VOLC_REALTIME_API_KEY:
-    raise ValueError(
-        "Volcengine Realtime API Key must be set via environment variable:\n"
-        "  - VOLC_REALTIME_API_KEY (from 火山引擎 Speech Console > API Key Management)"
-    )
+VOLC_ACCESS_KEY = os.getenv("VOLC_ACCESS_KEY")
+VOLC_SECRET_KEY = os.getenv("VOLC_SECRET_KEY")
 
 # Doubao TTS 2.0 V3 API config (天才童声 官方音色)
 # Now uses the unified VOLC_REALTIME_API_KEY for auth
 VOLC_TTS_V3_APP_ID = os.getenv("VOLC_TTS_V3_APP_ID")
-VOLC_TTS_V3_ACCESS_KEY = os.getenv("VOLC_TTS_V3_ACCESS_KEY", VOLC_REALTIME_API_KEY)
+VOLC_TTS_V3_ACCESS_KEY = os.getenv("VOLC_TTS_V3_ACCESS_KEY") or VOLC_REALTIME_API_KEY
 VOLC_TTS_V3_RESOURCE_ID = os.getenv("VOLC_TTS_V3_RESOURCE_ID", "seed-tts-2.0")
 VOLC_TTS_V3_VOICE_TYPE = os.getenv("VOLC_TTS_V3_VOICE_TYPE", "zh_male_tiancaitongsheng_uranus_bigtts")
 VOLC_TTS_V3_URL = "https://openspeech.bytedance.com/api/v3/tts/unidirectional"
