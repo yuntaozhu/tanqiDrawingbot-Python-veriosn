@@ -55,6 +55,7 @@ if REPLICATE_API_TOKEN:
 IDEOGRAM_API_KEY = os.getenv("IDEOGRAM_API_KEY")
 
 ARK_API_KEY = os.getenv("ARK_API_KEY")
+ARK_BASE_URL = os.getenv("ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3")
 ARK_AUDIO_MODEL = os.getenv("ARK_AUDIO_MODEL", "doubao-seed-2-0-lite-260428")
 ARK_CHAT_MODEL = os.getenv("ARK_CHAT_MODEL", "doubao-seed-2-0-mini-260428")
 ARK_DRAW_MODEL = os.getenv("ARK_DRAW_MODEL", "doubao-seedream-5-0-pro-260628")
@@ -68,11 +69,14 @@ VOLC_REALTIME_API_KEY = os.getenv("VOLC_REALTIME_API_KEY")
 VOLC_ACCESS_KEY = os.getenv("VOLC_ACCESS_KEY")
 VOLC_SECRET_KEY = os.getenv("VOLC_SECRET_KEY")
 
-# Doubao TTS 2.0 V3 API config (天才童声 官方音色)
-# Now uses the unified VOLC_REALTIME_API_KEY for auth
+# Doubao TTS 2.0 V3 API config (官方单向流式接口)
+# 支持新版统一 API Key (X-Api-Key) 或传统 AppID + AccessKey
+VOLC_TTS_V3_API_KEY = os.getenv("VOLC_TTS_V3_API_KEY") or VOLC_REALTIME_API_KEY
 VOLC_TTS_V3_APP_ID = os.getenv("VOLC_TTS_V3_APP_ID")
 VOLC_TTS_V3_ACCESS_KEY = os.getenv("VOLC_TTS_V3_ACCESS_KEY") or VOLC_REALTIME_API_KEY
 VOLC_TTS_V3_RESOURCE_ID = os.getenv("VOLC_TTS_V3_RESOURCE_ID", "seed-tts-2.0")
 VOLC_TTS_V3_VOICE_TYPE = os.getenv("VOLC_TTS_V3_VOICE_TYPE", "zh_male_tiancaitongsheng_uranus_bigtts")
-VOLC_TTS_V3_URL = "https://openspeech.bytedance.com/api/v3/tts/unidirectional"
+VOLC_TTS_V3_URL = os.getenv("VOLC_TTS_V3_URL", "https://openspeech.bytedance.com/api/v3/tts/unidirectional")
+VOLC_TTS_V3_FORMAT = os.getenv("VOLC_TTS_V3_FORMAT", "mp3")
+VOLC_TTS_V3_SAMPLE_RATE = int(os.getenv("VOLC_TTS_V3_SAMPLE_RATE", "24000"))
 

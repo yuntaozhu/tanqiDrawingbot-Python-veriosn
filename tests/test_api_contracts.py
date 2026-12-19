@@ -1,3 +1,5 @@
+import base64
+import json
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -62,6 +64,32 @@ class TestApiContracts(unittest.TestCase):
         mock_process.assert_called_once()
         _, kwargs = mock_process.call_args
         self.assertEqual(kwargs.get("audio_format"), "webm")
+
+    @patch("src.services.convert_audio_to_target_samplerate", side_effect=lambda b, target_sr=24000: b)
+    @patch("src.services.VOLC_TTS_V3_API_KEY", "test-volc-api-key")
+    @patch("src.services.requests.post")
+    def test_doubao_tts_v3_official_protocol(self, mock_post, _mock_conv):
+        from src.services import DeepSeekAPI
+
+        chunk1 = base64.b64encode(b"MP3DATA1").decode("utf-8")
+        chunk2 = base64.b64encode(b"MP3DATA2").decode("utf-8")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.iter_lines.return_value = [
+            json.dumps({"code": 0, "data": chunk1}).encode("utf-8"),
+            json.dumps({"code": 20000000, "data": chunk2}).encode("utf-8"),
+        ]
+        mock_post.return_value = mock_resp
+
+        audio = DeepSeekAPI()._generate_speech_v3("你好小朋友")
+        self.assertEqual(audio, b"MP3DATA1MP3DATA2")
+
+        _, kwargs = mock_post.call_args
+        self.assertEqual(kwargs["headers"]["X-Api-Key"], "test-volc-api-key")
+        self.assertEqual(kwargs["headers"]["X-Api-Resource-Id"], "seed-tts-2.0")
+        self.assertIn("X-Api-Request-Id", kwargs["headers"])
+        self.assertEqual(kwargs["json"]["req_params"]["text"], "你好小朋友")
+        self.assertEqual(kwargs["json"]["req_params"]["audio_params"]["format"], "mp3")
 
 
 if __name__ == "__main__":

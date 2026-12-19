@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import io
+import uuid
 from typing import Optional, List, Dict, Any
 import httpx
 from openai import OpenAI, AsyncOpenAI
@@ -13,7 +14,7 @@ import requests
 import replicate
 
 from src.config import (
-    ARK_API_KEY, ARK_AUDIO_MODEL, ARK_CHAT_MODEL, ARK_DRAW_MODEL, ARK_TTS_MODEL,
+    ARK_API_KEY, ARK_BASE_URL, ARK_AUDIO_MODEL, ARK_CHAT_MODEL, ARK_DRAW_MODEL, ARK_TTS_MODEL,
     EMBEDDING_MODEL_VISION, EMBEDDING_MODEL_TEXT,
     DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL,
     REPLICATE_API_TOKEN, IDEOGRAM_API_KEY,
@@ -22,8 +23,8 @@ from src.config import (
     TTS_API_KEY, TTS_BASE_URL,
     SILICONFLOW_API_KEY, SILICONFLOW_STT_MODEL,
     OPENAI_API_KEY,
-    VOLC_TTS_V3_APP_ID, VOLC_TTS_V3_ACCESS_KEY, VOLC_TTS_V3_RESOURCE_ID,
-    VOLC_TTS_V3_VOICE_TYPE, VOLC_TTS_V3_URL
+    VOLC_TTS_V3_API_KEY, VOLC_TTS_V3_APP_ID, VOLC_TTS_V3_ACCESS_KEY, VOLC_TTS_V3_RESOURCE_ID,
+    VOLC_TTS_V3_VOICE_TYPE, VOLC_TTS_V3_URL, VOLC_TTS_V3_FORMAT, VOLC_TTS_V3_SAMPLE_RATE
 )
 from src.utils import retry_with_backoff, preprocess_audio, get_image_metadata, detect_audio_format
 from tts_conversion_helper import convert_audio_to_target_samplerate
@@ -282,34 +283,52 @@ class DeepSeekAPI:
         print(f"[ERROR] [STT] All STT providers failed: {'; '.join(errors)}")
         return ""
 
-    def _generate_speech_v3(self, text: str) -> Optional[bytes]:
-        """Call Doubao TTS 2.0 V3 HTTP Chunked API with 天才童声 (zh_male_tiancaitongsheng_uranus_bigtts).
-        
-        Uses V3-exclusive request headers:
-          X-Api-App-Id      -> VOLC_TTS_V3_APP_ID
-          X-Api-Access-Key  -> VOLC_TTS_V3_ACCESS_KEY
-          X-Api-Resource-Id -> seed-tts-2.0
+    def _generate_speech_v3(self, text: str, voice_name: Optional[str] = None) -> Optional[bytes]:
+        """Call Doubao TTS 2.0 V3 Unidirectional Streaming API.
+
+        Official endpoint: https://openspeech.bytedance.com/api/v3/tts/unidirectional
+        Supports both:
+          - New Console unified key: X-Api-Key
+          - Legacy AppID + AccessKey: X-Api-App-Id + X-Api-Access-Key
         """
-        if not VOLC_TTS_V3_APP_ID or not VOLC_TTS_V3_ACCESS_KEY:
+        has_api_key = bool(VOLC_TTS_V3_API_KEY)
+        has_legacy_pair = bool(VOLC_TTS_V3_APP_ID and VOLC_TTS_V3_ACCESS_KEY)
+        if not has_api_key and not has_legacy_pair:
             return None
 
         headers = {
             "Content-Type": "application/json",
-            "X-Api-App-Id": VOLC_TTS_V3_APP_ID,
-            "X-Api-Access-Key": VOLC_TTS_V3_ACCESS_KEY,
             "X-Api-Resource-Id": VOLC_TTS_V3_RESOURCE_ID,
+            "X-Api-Request-Id": str(uuid.uuid4()),
         }
+        if has_legacy_pair:
+            headers["X-Api-App-Id"] = VOLC_TTS_V3_APP_ID
+            headers["X-Api-Access-Key"] = VOLC_TTS_V3_ACCESS_KEY
+        if has_api_key:
+            headers["X-Api-Key"] = VOLC_TTS_V3_API_KEY
+
+        speaker = (
+            voice_name
+            if voice_name and ("_bigtts" in voice_name or "_moon_" in voice_name)
+            else VOLC_TTS_V3_VOICE_TYPE
+        )
         payload = {
-            "text": text,
-            "voice_type": VOLC_TTS_V3_VOICE_TYPE,
-            "encoding": "mp3",
-            "speed_ratio": 0.92,
-            "volume_ratio": 1.0,
-            "pitch_ratio": 1.0,
-            # 语音指令：活泼欢快的孩童语气
-            "context_texts": ["用活泼欢快的孩童语气朗读"],
+            "user": {"uid": "tanqi_bot"},
+            "req_params": {
+                "text": text,
+                "speaker": speaker,
+                "audio_params": {
+                    "format": VOLC_TTS_V3_FORMAT,
+                    "sample_rate": VOLC_TTS_V3_SAMPLE_RATE,
+                    "speech_rate": -8,
+                },
+                "additions": json.dumps(
+                    {"context_texts": ["用活泼欢快的孩童语气朗读"]},
+                    ensure_ascii=False,
+                ),
+            },
         }
-        print(f"[DEBUG] [TTS_V3] Calling Doubao TTS 2.0 V3 ({VOLC_TTS_V3_VOICE_TYPE}): '{text[:60]}...'")
+        print(f"[DEBUG] [TTS_V3] Calling Doubao TTS 2.0 V3 ({speaker}): '{text[:60]}...'")
         resp = requests.post(
             VOLC_TTS_V3_URL,
             json=payload,
@@ -321,15 +340,26 @@ class DeepSeekAPI:
             raise RuntimeError(f"Doubao TTS V3 HTTP {resp.status_code}: {resp.text[:200]}")
 
         audio_chunks = []
-        for chunk in resp.iter_content(chunk_size=4096):
-            if chunk:
-                audio_chunks.append(chunk)
+        for raw_line in resp.iter_lines():
+            if not raw_line:
+                continue
+            try:
+                msg = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                audio_chunks.append(raw_line)
+                continue
+            code = msg.get("code")
+            if code not in (None, 0, 20000000):
+                raise RuntimeError(f"Doubao TTS V3 API Error {code}: {msg.get('message', msg)}")
+            data_b64 = msg.get("data")
+            if data_b64:
+                audio_chunks.append(base64.b64decode(data_b64))
+
         audio_bytes = b"".join(audio_chunks)
         if not audio_bytes:
             raise RuntimeError("Doubao TTS V3 returned empty audio")
         print(f"[DEBUG] [TTS_V3] Success! Received {len(audio_bytes)} bytes of audio.")
-        # Fix Android AudioTrack underrun: convert to 24000 Hz
-        audio_bytes = convert_audio_to_target_samplerate(audio_bytes, target_sr=24000)
+        audio_bytes = convert_audio_to_target_samplerate(audio_bytes, target_sr=VOLC_TTS_V3_SAMPLE_RATE)
         return audio_bytes
 
     @retry_with_backoff(max_retries=2)
@@ -356,10 +386,10 @@ class DeepSeekAPI:
         # 优先级 1：豆包 TTS 2.0 V3 — 天才童声（zh_male_tiancaitongsheng_uranus_bigtts）
         # 使用 HTTP Chunked 单向流式接口，携带 V3 专属请求头
         # ----------------------------------------------------------------
-        if VOLC_TTS_V3_APP_ID and VOLC_TTS_V3_ACCESS_KEY:
+        if VOLC_TTS_V3_API_KEY or (VOLC_TTS_V3_APP_ID and VOLC_TTS_V3_ACCESS_KEY):
             try:
                 start_time = time.time()
-                audio_bytes = self._generate_speech_v3(text)
+                audio_bytes = self._generate_speech_v3(text, voice_name=voice_name)
                 if audio_bytes:
                     duration = time.time() - start_time
                     base64_data = base64.b64encode(audio_bytes).decode('utf-8')
@@ -482,7 +512,7 @@ class DoubaoAPI:
 
     def __init__(self):
         self.api_key = ARK_API_KEY
-        self.base_url = "https://ark.cn-beijing.volces.com/api/v3"
+        self.base_url = ARK_BASE_URL
         self.audio_model = ARK_AUDIO_MODEL
         self.chat_model = ARK_CHAT_MODEL
         self.draw_model = ARK_DRAW_MODEL

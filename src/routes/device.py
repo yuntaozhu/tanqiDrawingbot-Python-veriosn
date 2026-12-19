@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+import uuid
 from fastapi import APIRouter, Request, HTTPException, Response, Query, Body
 from fastapi.responses import StreamingResponse
 from typing import Optional
@@ -64,7 +65,7 @@ async def timeout_generator(gen, limit=20.0):
 @router.post("/api/device/v1/chat")
 @router.post("/api/v1/chat")
 async def handle_chat(req: ChatRequest, request: Request, stream: Optional[bool] = Query(False)):
-    token = request.headers.get("x-device-token") or request.headers.get("authorization") or "anonymous_device"
+    token = _extract_device_token(request) or f"anon_{uuid.uuid4().hex[:12]}"
     ua = request.headers.get("user-agent")
     accept_header = request.headers.get("accept", "")
     logger.debug(f"[CONN] Incoming chat request from UA: {ua}, Token: {token[:5] if token else 'None'}***")
@@ -345,7 +346,9 @@ def get_conversation_history(
     request: Request,
     limit: int = Query(20, ge=1, le=100)
 ):
-    token = request.headers.get("x-device-token") or request.headers.get("authorization") or "anonymous_device"
+    token = _extract_device_token(request)
+    if not token:
+        raise HTTPException(status_code=401, detail="Unauthorized")
     logger.debug(f"[API] Loading history for token: {token}")
     
     context = ConversationManager.get_conversation_context(token)
