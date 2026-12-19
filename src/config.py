@@ -1,6 +1,9 @@
 import os
 from dotenv import load_dotenv
 
+# Support persistent server env outside git repo, then local .env
+if os.path.exists("/etc/tanqi/tanqi.env"):
+    load_dotenv("/etc/tanqi/tanqi.env")
 load_dotenv()
 
 # App configuration
@@ -11,9 +14,9 @@ CORS_ALLOW_ORIGINS = [
 ] or ["*"]
 IMAGE_ENGINE_ORDER = [
     e.strip().lower()
-    for e in os.getenv("IMAGE_ENGINE_ORDER", "ideogram,doubao").split(",")
+    for e in os.getenv("IMAGE_ENGINE_ORDER", "doubao,ideogram").split(",")
     if e.strip()
-] or ["ideogram", "doubao"]
+] or ["doubao", "ideogram"]
 
 # DB URL
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./app_history.db")
@@ -59,13 +62,21 @@ EMBEDDING_MODEL_TEXT = os.getenv("EMBEDDING_MODEL_TEXT", "doubao-embedding-large
 
 # Volcengine Realtime Voice API config - New Console (API Key method)
 # Set via environment variables (never hardcode secrets).
-VOLC_REALTIME_API_KEY = os.getenv("VOLC_REALTIME_API_KEY")
+VOLC_REALTIME_API_KEY = (
+    os.getenv("VOLC_REALTIME_API_KEY")
+    or os.getenv("VOLC_REALTIME_ACCESS_KEY")
+    or os.getenv("VOLC_API_KEY")
+)
 VOLC_ACCESS_KEY = os.getenv("VOLC_ACCESS_KEY")
 VOLC_SECRET_KEY = os.getenv("VOLC_SECRET_KEY")
 
 # Doubao TTS 2.0 V3 API config (官方单向流式接口)
 # 支持新版统一 API Key (X-Api-Key) 或传统 AppID + AccessKey
-VOLC_TTS_V3_API_KEY = os.getenv("VOLC_TTS_V3_API_KEY") or VOLC_REALTIME_API_KEY
+VOLC_TTS_V3_API_KEY = (
+    os.getenv("VOLC_TTS_V3_API_KEY")
+    or VOLC_REALTIME_API_KEY
+    or os.getenv("VOLC_TTS_V3_ACCESS_KEY")
+)
 VOLC_TTS_V3_APP_ID = os.getenv("VOLC_TTS_V3_APP_ID")
 VOLC_TTS_V3_ACCESS_KEY = os.getenv("VOLC_TTS_V3_ACCESS_KEY") or VOLC_REALTIME_API_KEY
 VOLC_TTS_V3_RESOURCE_ID = os.getenv("VOLC_TTS_V3_RESOURCE_ID", "seed-tts-2.0")
